@@ -5,8 +5,8 @@ import PackageDescription
 
 // Rust FFI binary: a local build (`make walletkit-ffi`), then the GitHub
 // release. `Scripts/release.sh` rewrites the two lines below.
-let ffiVersion = "0.10.0"
-let ffiChecksum = "a6c91e1d028579350e51588e62aeeb7d3a04ab9538da892b5b5a23b5da30bcfa"
+let ffiVersion = "0.11.0"
+let ffiChecksum = "30a3e25cedbb9895172f0fc2063c76d5c6736ab124f3ae85856a0bffaab73e32"
 
 let ffiTarget: Target = {
     let localPath = "Frameworks/WalletKitFFI.xcframework"
