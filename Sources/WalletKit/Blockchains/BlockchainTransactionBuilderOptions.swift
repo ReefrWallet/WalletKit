@@ -23,6 +23,10 @@ public enum BlockchainTransactionBuilderOptions: Sendable {
     /// (type-2) transaction.
     case legacyEip155
 
+    /// ABI-encoded call data for a native ETH transfer: the recipient is called with the amount as its value.
+    /// ERC-20 transfers reject it.
+    case ethereumCallData(Data)
+
     /// Override the EIP-1559 fee fields for an Ethereum transaction.
     ///
     /// `nil` sub-fields fall back to the value fetched from the node.
@@ -46,6 +50,13 @@ public enum BlockchainTransactionBuilderOptions: Sendable {
     /// Caps the SUN a TRC-20 smart-contract call may consume for Energy and
     /// Bandwidth. This is a spending limit, not a validator priority fee.
     case tronFeeLimit(UInt64?)
+
+    /// ABI-encoded call data for a TRX transfer: the recipient contract is called with the amount as its call value.
+    /// TRC-20 transfers reject it.
+    case tronCallData(Data)
+
+    /// The note (`raw_data.data`) of a Tron transaction. The network charges a memo fee for it.
+    case tronMemo(Data)
 
     /// Forces the bounce flag of a TON transfer. Without it the recipient's friendly-address
     /// tag decides; a raw address is resolved from the recipient's on-chain state.

@@ -265,11 +265,30 @@ public struct TronClient: BlockchainClientProtocol, Sendable { // swiftlint:disa
         recipient: TronAddress,
         amount: BigUInt,
         token: String?,
-        feeLimit: UInt64?
+        feeLimit: UInt64?,
+        callData: Data? = nil,
+        memo: Data? = nil
     ) async throws -> Data {
         let response: [String: Any]
 
-        if let token {
+        if let callData {
+            guard token == nil else {
+                throw BlockchainTransactionBuilderError.invalidToken(reason: "Tron call data can only be sent with TRX.")
+            }
+
+            guard amount <= BigUInt(UInt64.max) else {
+                throw BlockchainTransactionBuilderError.amountTooLarge
+            }
+
+            response = try await post("wallet/triggersmartcontract", body: [
+                "call_value": UInt64(amount),
+                "contract_address": recipient.string,
+                "data": callData.bareHex,
+                "fee_limit": feeLimit ?? 100_000_000,
+                "owner_address": sender.string,
+                "visible": true
+            ])
+        } else if let token {
             let contract = try TronAddress(string: token)
             let recipientParameter = recipient.rawBytes.dropFirst().map { String(format: "%02x", $0) }.joined()
             let amountParameter = String(amount, radix: 16).leftPadding(to: 64)
@@ -300,6 +319,13 @@ public struct TronClient: BlockchainClientProtocol, Sendable { // swiftlint:disa
         guard transaction["raw_data_hex"] != nil else {
             let reason = (response["Error"] as? String) ?? Self.rejectionReason(response)
             throw WalletKitError.internalError(message: "Tron node did not construct a transaction: \(reason)")
+        }
+
+        // `triggersmartcontract` ignores `extra_data`, so the memo is added here.
+        if let memo, !memo.isEmpty {
+            return try TronRawTransaction(envelope: JSONSerialization.data(withJSONObject: transaction))
+                .adding(memo: memo)
+                .signingEnvelope()
         }
 
         return try JSONSerialization.data(withJSONObject: transaction)

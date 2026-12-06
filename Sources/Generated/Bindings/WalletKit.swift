@@ -7531,6 +7531,67 @@ public func FfiConverterTypeCardanoTransactionOutputFfi_lower(_ value: CardanoTr
 }
 
 
+/**
+ * One output of a transfer: `lovelace` to `address`, plus `token` when set.
+ */
+public struct CardanoTransferOutputFfi: Equatable, Hashable, Codable {
+    public var address: String
+    public var lovelace: String
+    public var token: CardanoAssetFfi?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(address: String, lovelace: String, token: CardanoAssetFfi?) {
+        self.address = address
+        self.lovelace = lovelace
+        self.token = token
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension CardanoTransferOutputFfi: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCardanoTransferOutputFfi: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CardanoTransferOutputFfi {
+        return
+            try CardanoTransferOutputFfi(
+                address: FfiConverterString.read(from: &buf), 
+                lovelace: FfiConverterString.read(from: &buf), 
+                token: FfiConverterOptionTypeCardanoAssetFfi.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CardanoTransferOutputFfi, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.address, into: &buf)
+        FfiConverterString.write(value.lovelace, into: &buf)
+        FfiConverterOptionTypeCardanoAssetFfi.write(value.token, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCardanoTransferOutputFfi_lift(_ buf: RustBuffer) throws -> CardanoTransferOutputFfi {
+    return try FfiConverterTypeCardanoTransferOutputFfi.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCardanoTransferOutputFfi_lower(_ value: CardanoTransferOutputFfi) -> RustBuffer {
+    return FfiConverterTypeCardanoTransferOutputFfi.lower(value)
+}
+
+
 public struct CardanoUnsignedTransactionFfi: Equatable, Hashable, Codable {
     public var fee: String
     public var inputs: [CardanoTransactionInputFfi]
@@ -11299,6 +11360,31 @@ fileprivate struct FfiConverterSequenceTypeCardanoTransactionOutputFfi: FfiConve
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeCardanoTransferOutputFfi: FfiConverterRustBuffer {
+    typealias SwiftType = [CardanoTransferOutputFfi]
+
+    public static func write(_ value: [CardanoTransferOutputFfi], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeCardanoTransferOutputFfi.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [CardanoTransferOutputFfi] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [CardanoTransferOutputFfi]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeCardanoTransferOutputFfi.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeCardanoUsedIndicesFfi: FfiConverterRustBuffer {
     typealias SwiftType = [CardanoUsedIndicesFfi]
 
@@ -11929,6 +12015,22 @@ public func cardanoBaseAddress(accountXpub: String, networkId: UInt8, paymentRol
         FfiConverterUInt8.lower(networkId),
         FfiConverterUInt32.lower(paymentRole),
         FfiConverterUInt32.lower(paymentIndex),uniffiCallStatus
+    )
+})
+}
+/**
+ * Builds one transaction paying every output in `outputs`, in order, from
+ * `utxos`. `signing_paths` assumes external address 0; callers spending from
+ * other addresses replace it.
+ */
+public func cardanoBuildMultiTransfer(changeAddress: String, outputs: [CardanoTransferOutputFfi], protocolParameters: CardanoProtocolParametersFfi, utxos: [CardanoUtxoFfi])throws  -> CardanoUnsignedTransactionFfi  {
+    return try  FfiConverterTypeCardanoUnsignedTransactionFfi_lift(try rustCallWithError(FfiConverterTypeWalletKitErrorFfi_lift) {
+        uniffiCallStatus in
+    uniffi_walletkit_ffi_fn_func_cardano_build_multi_transfer(
+        FfiConverterString.lower(changeAddress),
+        FfiConverterSequenceTypeCardanoTransferOutputFfi.lower(outputs),
+        FfiConverterTypeCardanoProtocolParametersFfi_lower(protocolParameters),
+        FfiConverterSequenceTypeCardanoUtxoFfi.lower(utxos),uniffiCallStatus
     )
 })
 }
@@ -12571,6 +12673,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_walletkit_ffi_checksum_func_cardano_base_address() != 13434) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_walletkit_ffi_checksum_func_cardano_build_multi_transfer() != 9238) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_walletkit_ffi_checksum_func_cardano_build_staking() != 36350) {

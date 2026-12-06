@@ -181,6 +181,39 @@ public struct TronRawTransaction: Equatable, Sendable {
         return (try? tronRawData(transaction: json)) == rawBytes
     }
 
+    /// This transaction with `memo` as its note, re-encoded field by field. Throws unless the result decodes to
+    /// the same contract with that memo.
+    public func adding(memo: Data) throws -> TronRawTransaction {
+        guard
+            var envelope = try JSONSerialization.jsonObject(with: signingEnvelope()) as? [String: Any],
+            var rawData = envelope["raw_data"] as? [String: Any]
+        else {
+            throw Self.invalid("unexpected signing envelope")
+        }
+
+        rawData["data"] = memo.bareHex
+        envelope["raw_data"] = rawData
+
+        guard let json = String(bytes: try JSONSerialization.data(withJSONObject: envelope), encoding: .utf8) else {
+            throw Self.invalid("unexpected signing envelope")
+        }
+
+        let transaction = try TronRawTransaction(rawBytes: try tronRawData(transaction: json))
+
+        guard
+            transaction.contract == contract,
+            transaction.expiration == expiration,
+            transaction.feeLimit == feeLimit,
+            transaction.memo == memo,
+            transaction.refBlockBytes == refBlockBytes,
+            transaction.refBlockHash == refBlockHash
+        else {
+            throw Self.invalid("memo re-encoding changed the transaction")
+        }
+
+        return transaction
+    }
+
     private var contractJSON: [String: Any] {
         switch contract {
         case let .transfer(owner, to, amount):

@@ -329,6 +329,65 @@ struct EthereumTransactionBuilderTests {
         let balance = try await client.erc20Balance(token: mockUSDC, owner: walletA)
         #expect(balance == mintAmount)
     }
+
+    // MARK: - Native transfer with call data
+
+    @Test func nativeTransferCarriesCallData() async throws {
+        let node = try await EthereumNode.start()
+        defer { node.stop() }
+
+        let vectors = loadEthAddressVectors()
+        let signerA = try makeEthSigner(privateKeyHex: vectors[0].privateKey, chainId: node.chainId)
+        let deployerSigner = try makeEthSigner(
+            privateKeyHex: anvilDefaultAccountPrivateKeyHex,
+            chainId: node.chainId
+        )
+
+        let walletA = try signerA.address()
+        try await node.setBalance(walletA, wei: BigUInt(1_000_000_000_000_000_000) * 10)
+
+        let client = EthereumRPCClient(endpoint: node.endpoint, chainId: node.chainId)
+        let gasPrice = try await node.gasPrice()
+
+        let deployReceipt = try await sendRaw(
+            signer: deployerSigner, to: nil, value: 0, data: mockUSDCCreationBytecode, gasLimit: 1_000_000,
+            node: node, client: client, gasPrice: gasPrice
+        )
+
+        let mockUSDC = try EthereumAddress(string: try #require(deployReceipt.contractAddress))
+        let mintAmount = BigUInt(1_000_000_000)
+        let mintCallData = EthereumABI.encodeCall(
+            selector: EthereumABI.selector("mint(address,uint256)"),
+            parameters: [.address(walletA), .uint256(mintAmount)]
+        )
+
+        let txBytes = try await EthereumTransactionBuilder(client: client).buildTransfer(
+            sender: walletA, recipient: mockUSDC, amount: 0, token: nil, options: [.ethereumCallData(mintCallData)]
+        )
+
+        let signed = try await signerA.sign(transaction: txBytes)
+        let hash = try await client.broadcast(signed)
+        let receipt = try await node.waitForReceipt(hash)
+        #expect(receipt.status == "0x1", "a transfer with mint call data should succeed")
+
+        let balance = try await client.erc20Balance(token: mockUSDC, owner: walletA)
+        #expect(balance == mintAmount)
+    }
+
+    @Test func tokenTransferRejectsCallData() async throws {
+        let client = try EthereumRPCClient(endpoint: #require(URL(string: "http://127.0.0.1:1")))
+        let address = try EthereumAddress(string: loadEthAddressVectors()[0].address)
+
+        await #expect(throws: BlockchainTransactionBuilderError.self) {
+            try await EthereumTransactionBuilder(client: client).buildTransfer(
+                sender: address,
+                recipient: address,
+                amount: 1,
+                token: address.string,
+                options: [.ethereumCallData(Data([0x01]))]
+            )
+        }
+    }
 }
 
 // MARK: - Helpers (local to this file)

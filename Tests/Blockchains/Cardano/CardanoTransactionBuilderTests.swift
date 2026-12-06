@@ -57,6 +57,40 @@ struct CardanoTransactionBuilderTests {
         })
     }
 
+    @Test func buildsOneTransactionForSeveralRecipients() async throws {
+        let account = try descriptor(network: .preprod)
+        let policy = String(repeating: "09", count: 28)
+        let builder = builder(account: account, utxos: """
+        [{
+          "address":"\(account.receiveAddress.string)",
+          "amount":[
+            {"unit":"lovelace","quantity":"10000000"},
+            {"unit":"\(policy)54455354","quantity":"10"}
+          ],
+          "output_index":0,
+          "tx_hash":"\(String(repeating: "06", count: 32))"
+        }]
+        """)
+        let first = try account.address(role: 0, index: 1)
+        let second = try account.address(role: 0, index: 2)
+
+        let envelope = try await builder.buildTransfer(sender: account, outputs: [
+            CardanoTransferOutput(amount: 1_500_000, recipient: first),
+            CardanoTransferOutput(amount: 4, recipient: second, recipientLovelace: 2_000_000, token: "\(policy)54455354")
+        ])
+        let transaction = try JSONDecoder().decode(CardanoUnsignedTransaction.self, from: envelope)
+
+        #expect(transaction.outputs[0].address == first.string)
+        #expect(transaction.outputs[0].lovelace == "1500000")
+        #expect(transaction.outputs[1].address == second.string)
+        #expect(transaction.outputs[1].assets.map(\.quantity) == ["4"])
+        #expect(transaction.outputs.contains { $0.isChange && $0.assets.contains { $0.quantity == "6" } })
+
+        await #expect(throws: WalletKitError.self) {
+            _ = try await builder.buildTransfer(sender: account, outputs: [])
+        }
+    }
+
     @Test func rejectsARecipientFromAnotherNetworkBeforeRequestingUtxos() async throws {
         let account = try descriptor(network: .preprod)
         let recipient = try descriptor(network: .mainnet).receiveAddress

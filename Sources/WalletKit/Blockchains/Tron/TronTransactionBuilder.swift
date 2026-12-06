@@ -17,19 +17,31 @@ public struct TronTransactionBuilder: BlockchainTransactionBuilderProtocol {
         token: String?,
         options: [BlockchainTransactionBuilderOptions]
     ) async throws -> Data {
-        let feeLimit = options.lazy.compactMap { option in
-            if case let .tronFeeLimit(value) = option {
-                return value
-            }
+        var callData: Data?
+        var feeLimit: UInt64?
+        var memo: Data?
 
-            return nil
-        }.first
+        for option in options {
+            switch option {
+            case let .tronCallData(value):
+                callData = value
+            case let .tronFeeLimit(value):
+                feeLimit = value
+            case let .tronMemo(value):
+                memo = value
+            default:
+                break
+            }
+        }
+
         return try await client.buildTransfer(
             sender: sender,
             recipient: recipient,
             amount: amount,
             token: token,
-            feeLimit: feeLimit
+            feeLimit: feeLimit,
+            callData: callData,
+            memo: memo
         )
     }
 }
