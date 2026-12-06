@@ -33,7 +33,8 @@ public struct EthereumTransactionBuilder: BlockchainTransactionBuilderProtocol {
     /// Builds unsigned Ethereum transaction bytes for a transfer of `amount`
     /// of `token` from `sender` to `recipient`.
     ///
-    /// Native ETH is a plain value call to `recipient`; ERC-20 is a
+    /// Native ETH is a value call to `recipient`, with
+    /// ``BlockchainTransactionBuilderOptions/ethereumCallData(_:)`` as its data if given; ERC-20 is a
     /// `transfer(address,uint256)` call to the token contract. Both go
     /// through ``buildCall(sender:to:value:data:options:)``.
     ///
@@ -52,7 +53,7 @@ public struct EthereumTransactionBuilder: BlockchainTransactionBuilderProtocol {
     ///   ``EthereumPKeySigner/sign(transaction:)`` or
     ///   ``EthereumTrezorSigner/sign(transaction:)``.
     /// - Throws: ``BlockchainTransactionBuilderError/invalidToken(reason:)``
-    ///   if `token` isn't a valid Ethereum address;
+    ///   if `token` isn't a valid Ethereum address or comes with call data;
     ///   ``BlockchainClientError`` on RPC failures.
     public func buildTransfer(
         sender: EthereumAddress,
@@ -65,7 +66,13 @@ public struct EthereumTransactionBuilder: BlockchainTransactionBuilderProtocol {
         let value: BigUInt
         let data: Data
 
+        let callData = options.ethereumCallData
+
         if let token {
+            guard callData == nil else {
+                throw BlockchainTransactionBuilderError.invalidToken(reason: "Call data can only be sent with ETH.")
+            }
+
             guard let contract = try? EthereumAddress(string: token) else {
                 throw BlockchainTransactionBuilderError.invalidToken(
                     reason: "'\(token)' is not a valid Ethereum address"
@@ -81,7 +88,7 @@ public struct EthereumTransactionBuilder: BlockchainTransactionBuilderProtocol {
         } else {
             to = recipient
             value = amount
-            data = Data()
+            data = callData ?? Data()
         }
 
         return try await buildCall(sender: sender, to: to, value: value, data: data, options: options)
@@ -161,6 +168,17 @@ private extension Array where Element == BlockchainTransactionBuilderOptions {
         contains { if case .legacyEip155 = $0 {
             return true
         }; return false }
+    }
+
+    /// The first `.ethereumCallData`, or `nil` if none was supplied.
+    var ethereumCallData: Data? {
+        for option in self {
+            if case let .ethereumCallData(data) = option {
+                return data
+            }
+        }
+
+        return nil
     }
 
     /// Extracts the first `.ethereumFeeOverride` from the options array, or

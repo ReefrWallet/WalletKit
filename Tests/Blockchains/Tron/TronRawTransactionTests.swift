@@ -224,6 +224,31 @@ struct TronRawTransactionTests {
         #expect(transaction.isTrezorReproducible)
     }
 
+    /// Nile's `createtransaction` with `extra_data` "hello note" put the memo where `adding(memo:)` does.
+    @Test func addingAMemoMatchesTheNode() throws {
+        let nodeHex = "0a0225a2220852b3e311862f08d34090a69be4a434520a68656c6c6f206e6f74655a67080112630a2d747970652e676f"
+            + "6f676c65617069732e636f6d2f70726f746f636f6c2e5472616e73666572436f6e747261637412320a1541fd49eda0f2"
+            + "3ff7ec1d03b52c3a45991c24cd440e121541eca9bc828a3005b9a3b909f2cc5c2a54794de05f18c0843d70a6db97e4a434"
+        let memoField = "520a68656c6c6f206e6f7465"
+        let transaction = try TronRawTransaction(
+            rawBytes: Data(hexString: nodeHex.replacingOccurrences(of: memoField, with: ""))
+        )
+
+        #expect(try transaction.adding(memo: Data("hello note".utf8)).rawBytes.bareHex == nodeHex)
+    }
+
+    @Test func addingAMemoKeepsACallsValue() throws {
+        let transaction = try TronRawTransaction(
+            rawBytes: Data(hexString: Self.triggerWithCallValueHex.replacingOccurrences(of: "52046D656D6F", with: ""))
+        )
+
+        #expect(transaction.memo == nil)
+        #expect(
+            try transaction.adding(memo: Data("memo".utf8)).rawBytes.bareHex
+                == Self.triggerWithCallValueHex.lowercased()
+        )
+    }
+
     /// Trezor's firmware has no cancel-all contract.
     @Test func cancelAllUnfreezeIsNotTrezorReproducible() throws {
         let transaction = try TronRawTransaction(rawBytes: Data(hexString: Self.cancelAllUnfreezeHex))

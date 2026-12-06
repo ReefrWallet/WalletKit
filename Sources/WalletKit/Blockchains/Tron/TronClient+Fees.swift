@@ -21,6 +21,8 @@ public struct TronFeeEstimate: Equatable, Sendable {
     public let bandwidthBurnSun: UInt64
     /// TRX (in SUN) burned for the energy the account's resources don't cover.
     public let energyBurnSun: UInt64
+    /// TRX (in SUN) burned for the transaction's note, which resources never cover.
+    public let memoFeeSun: UInt64
     /// Energy the account has left today (staked), which pays for `energy` first.
     public let availableEnergy: UInt64
     /// Bandwidth the account has left today in the pool that can pay: the staked or the free
@@ -34,6 +36,7 @@ public struct TronFeeEstimate: Equatable, Sendable {
         bandwidth: UInt64,
         bandwidthBurnSun: UInt64 = 0,
         energyBurnSun: UInt64 = 0,
+        memoFeeSun: UInt64 = 0,
         availableEnergy: UInt64 = 0,
         availableBandwidth: UInt64 = 0,
         resources: TronResourceUsage? = nil
@@ -42,14 +45,15 @@ public struct TronFeeEstimate: Equatable, Sendable {
         self.bandwidth = bandwidth
         self.bandwidthBurnSun = bandwidthBurnSun
         self.energyBurnSun = energyBurnSun
+        self.memoFeeSun = memoFeeSun
         self.availableEnergy = availableEnergy
         self.availableBandwidth = availableBandwidth
         self.resources = resources
     }
 
-    /// TRX (in SUN) expected to be burned after the account's resources.
+    /// TRX (in SUN) expected to be burned after the account's resources, the memo fee included.
     public var burnedSun: UInt64 {
-        bandwidthBurnSun + energyBurnSun
+        bandwidthBurnSun + energyBurnSun + memoFeeSun
     }
 
     /// Whether the account's own resources pay for the whole transaction.
@@ -97,12 +101,14 @@ public extension TronClient {
 
         let energyBurn = energyUsed > availableEnergy ? (energyUsed - availableEnergy) * prices.energyFee : 0
         let bandwidthBurn = bandwidth > availableBandwidth ? bandwidth * prices.transactionFee : 0
+        let memoFee = transaction.memo?.isEmpty == false ? prices.memoFee : 0
 
         return TronFeeEstimate(
             energy: energyUsed,
             bandwidth: bandwidth,
             bandwidthBurnSun: bandwidthBurn,
             energyBurnSun: energyBurn,
+            memoFeeSun: memoFee,
             availableEnergy: availableEnergy,
             availableBandwidth: availableBandwidth,
             resources: Self.resourceUsage(resourcesJSON)
@@ -133,13 +139,17 @@ private extension TronClient {
 
     /// Energy and bandwidth prices in SUN, defaulting to the current
     /// mainnet values if the node omits them.
-    static func chainParameters(_ json: [String: Any]) -> (energyFee: UInt64, transactionFee: UInt64) {
+    static func chainParameters(_ json: [String: Any]) -> (energyFee: UInt64, memoFee: UInt64, transactionFee: UInt64) {
         let parameters = json["chainParameter"] as? [[String: Any]] ?? []
         func value(_ key: String, default fallback: UInt64) -> UInt64 {
             parameters.first { $0["key"] as? String == key }.flatMap { uint64($0["value"]) } ?? fallback
         }
 
-        return (value("getEnergyFee", default: 100), value("getTransactionFee", default: 1_000))
+        return (
+            value("getEnergyFee", default: 100),
+            value("getMemoFee", default: 1_000_000),
+            value("getTransactionFee", default: 1_000)
+        )
     }
 
     static func difference(_ json: [String: Any], _ limit: String, _ used: String) -> UInt64 {
