@@ -185,39 +185,16 @@ public struct CardanoClient: BlockchainClientProtocol, Sendable {
 
     /// Builds an ADA or native-asset transfer from UTxOs at any of the account's
     /// payment addresses. A token output requires an explicit lovelace amount.
-    func buildTransfer(
-        _ owner: CardanoAccountDescriptor,
-        recipientLovelace: UInt64?,
-        recipient: CardanoAddress,
-        amount: BigUInt,
-        token: String?
-    ) async throws -> CardanoUnsignedTransactionFfi {
-        guard amount <= BigUInt(UInt64.max) else {
-            throw BlockchainTransactionBuilderError.amountTooLarge
-        }
-
+    func buildTransfer(_ owner: CardanoAccountDescriptor, outputs: [CardanoTransferOutput]) async throws -> CardanoUnsignedTransactionFfi {
+        let outputs = try outputs.map { try $0.ffi() }
         let (utxos, pathsByInput) = try await spendableUTxOs(owner)
         let parameters: ProtocolParameters = try await get("epochs/latest/parameters")
-        let selectedAsset: CardanoAssetFfi?
-
-        if let token {
-            guard let asset = CardanoAssetId(unit: token) else {
-                throw WalletKitError.invalidAddress(reason: "Invalid Cardano asset identifier")
-            }
-
-            selectedAsset = asset.ffi(quantity: amount.description)
-        } else {
-            selectedAsset = nil
-        }
 
         var result = try remappingWalletKitError {
-            try cardanoBuildTransfer(
-                amount: amount.description,
+            try cardanoBuildMultiTransfer(
                 changeAddress: owner.receiveAddress.string,
-                recipientLovelace: token == nil ? amount.description : String(recipientLovelace ?? 0),
+                outputs: outputs,
                 protocolParameters: parameters.ffi,
-                recipient: recipient.string,
-                token: selectedAsset,
                 utxos: utxos
             )
         }

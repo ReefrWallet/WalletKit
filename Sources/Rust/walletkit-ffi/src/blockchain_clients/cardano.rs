@@ -320,6 +320,14 @@ pub fn cardano_transaction_body_hash(transaction_body: Vec<u8>) -> Result<Vec<u8
     Ok(Blake2b::<U32>::digest(body.to_bytes()).to_vec())
 }
 
+/// One output of a transfer: `lovelace` to `address`, plus `token` when set.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CardanoTransferOutputFfi {
+    pub address: String,
+    pub lovelace: String,
+    pub token: Option<CardanoAssetFfi>,
+}
+
 /// Builds an ADA or native-asset transfer from `utxos`. `signing_paths` assumes
 /// external address 0; callers spending from other addresses replace it.
 #[uniffi::export]
@@ -332,13 +340,30 @@ pub fn cardano_build_transfer(
     token: Option<CardanoAssetFfi>,
     utxos: Vec<CardanoUtxoFfi>,
 ) -> Result<CardanoUnsignedTransactionFfi, WalletKitErrorFfi> {
-    let amount = BigNum::from_str(&amount).map_err(signing_failed)?;
-    if amount.is_zero() {
-        return Err(signing_failed(
-            "Cardano transfer amount must be greater than zero",
-        ));
+    let output = match token {
+        Some(token) => CardanoTransferOutputFfi {
+            address: recipient,
+            lovelace: recipient_lovelace,
+            token: Some(CardanoAssetFfi { quantity: amount, ..token }),
+        },
+        None => CardanoTransferOutputFfi { address: recipient, lovelace: amount, token: None },
+    };
+    cardano_build_multi_transfer(change_address, vec![output], protocol_parameters, utxos)
+}
+
+/// Builds one transaction paying every output in `outputs`, in order, from
+/// `utxos`. `signing_paths` assumes external address 0; callers spending from
+/// other addresses replace it.
+#[uniffi::export]
+pub fn cardano_build_multi_transfer(
+    change_address: String,
+    outputs: Vec<CardanoTransferOutputFfi>,
+    protocol_parameters: CardanoProtocolParametersFfi,
+    utxos: Vec<CardanoUtxoFfi>,
+) -> Result<CardanoUnsignedTransactionFfi, WalletKitErrorFfi> {
+    if outputs.is_empty() {
+        return Err(signing_failed("Cardano transfer has no outputs"));
     }
-    let recipient = Address::from_bech32(&recipient).map_err(invalid_address)?;
     let change_address = Address::from_bech32(&change_address).map_err(invalid_address)?;
     let fee = LinearFee::new(
         &BigNum::from(protocol_parameters.min_fee_a),
@@ -353,8 +378,6 @@ pub fn cardano_build_transfer(
         .pool_deposit(&BigNum::from(protocol_parameters.pool_deposit))
         .build()
         .map_err(signing_failed)?;
-    let recipient_lovelace = BigNum::from_str(&recipient_lovelace).map_err(signing_failed)?;
-    let token_value = token.map(|asset| multiasset_value(vec![asset])).transpose()?;
     let mut available = TransactionUnspentOutputs::new();
     for utxo in utxos {
         let address = Address::from_bech32(&utxo.address).map_err(invalid_address)?;
@@ -369,13 +392,26 @@ pub fn cardano_build_transfer(
     }
 
     let mut builder = TransactionBuilder::new(&config);
-    let mut recipient_value = Value::new(&if token_value.is_some() { recipient_lovelace } else { amount.clone() });
-    if let Some(token_value) = token_value {
-        recipient_value.set_multiasset(&token_value);
+    for output in outputs {
+        let address = Address::from_bech32(&output.address).map_err(invalid_address)?;
+        let lovelace = BigNum::from_str(&output.lovelace).map_err(signing_failed)?;
+        let mut value = Value::new(&lovelace);
+        match output.token {
+            Some(token) => {
+                if BigNum::from_str(&token.quantity).map_err(signing_failed)?.is_zero() {
+                    return Err(signing_failed("Cardano transfer amount must be greater than zero"));
+                }
+                value.set_multiasset(&multiasset_value(vec![token])?);
+            }
+            None if lovelace.is_zero() => {
+                return Err(signing_failed("Cardano transfer amount must be greater than zero"));
+            }
+            None => {}
+        }
+        builder
+            .add_output(&TransactionOutput::new(&address, &value))
+            .map_err(signing_failed)?;
     }
-    builder
-        .add_output(&TransactionOutput::new(&recipient, &recipient_value))
-        .map_err(signing_failed)?;
     builder
         .add_inputs_from(&available, CoinSelectionStrategyCIP2::LargestFirstMultiAsset)
         .map_err(signing_failed)?;
@@ -384,6 +420,7 @@ pub fn cardano_build_transfer(
         .map_err(signing_failed)?;
 
     let body = builder.build().map_err(signing_failed)?;
+    let change_bech32 = change_address.to_bech32(None).map_err(signing_failed)?;
     let inputs = (0..body.inputs().len())
         .map(|index| {
             let input = body.inputs().get(index);
@@ -399,7 +436,7 @@ pub fn cardano_build_transfer(
             let address = output.address().to_bech32(None).map_err(signing_failed)?;
             Ok(CardanoTransactionOutputFfi {
                 assets: value_assets(&output.amount()),
-                is_change: address == change_address.to_bech32(None).map_err(signing_failed)?,
+                is_change: address == change_bech32,
                 lovelace: output.amount().coin().to_str(),
                 address,
             })
@@ -852,6 +889,43 @@ mod tests {
         assert_eq!(unsigned.inputs.len(), 1);
         assert!(unsigned.outputs.iter().any(|output| output.assets.iter().any(|asset| asset.quantity == "3")));
         assert!(unsigned.outputs.iter().any(|output| output.is_change));
+    }
+
+    #[test]
+    fn multi_transfer_pays_every_output_in_one_transaction() {
+        let xpub = cardano_account_xpub(CardanoRootSecretFfi::bip39(ENTROPY.to_vec()), 0).unwrap();
+        let sender = cardano_base_address(xpub.clone(), 0, 0, 0).unwrap();
+        let first = cardano_base_address(xpub.clone(), 0, 0, 1).unwrap();
+        let second = cardano_base_address(xpub, 0, 0, 2).unwrap();
+        let asset = CardanoAssetFfi { name: b"TEST".to_vec(), policy_id: vec![9; 28], quantity: "10".to_string() };
+        let unsigned = cardano_build_multi_transfer(
+            sender.clone(),
+            vec![
+                CardanoTransferOutputFfi { address: first.clone(), lovelace: "1500000".to_string(), token: None },
+                CardanoTransferOutputFfi {
+                    address: second.clone(),
+                    lovelace: "2000000".to_string(),
+                    token: Some(CardanoAssetFfi { quantity: "4".to_string(), ..asset.clone() }),
+                },
+            ],
+            protocol_parameters(),
+            vec![CardanoUtxoFfi {
+                address: sender,
+                assets: vec![asset],
+                lovelace: "10000000".to_string(),
+                output_index: 0,
+                tx_hash: vec![6; 32],
+            }],
+        )
+        .unwrap();
+
+        assert_eq!(unsigned.outputs[0].address, first);
+        assert_eq!(unsigned.outputs[0].lovelace, "1500000");
+        assert_eq!(unsigned.outputs[1].address, second);
+        assert_eq!(unsigned.outputs[1].assets[0].quantity, "4");
+        assert!(unsigned.outputs.iter().any(|output| output.is_change
+            && output.assets.iter().any(|asset| asset.quantity == "6")));
+        assert!(cardano_build_multi_transfer(first, vec![], protocol_parameters(), vec![]).is_err());
     }
 
     #[test]

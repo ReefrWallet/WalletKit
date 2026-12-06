@@ -119,15 +119,65 @@ public struct CardanoTransactionBuilder: BlockchainTransactionBuilderProtocol, S
             return value
         }.last
 
-        return try JSONEncoder()
-            .encode(CardanoUnsignedTransaction(
-                try await client.buildTransfer(
-                    account,
-                    recipientLovelace: recipientLovelace,
-                    recipient: address,
-                    amount: amount,
-                    token: token
-                )
-            ))
+        return try await buildTransfer(
+            sender: account,
+            outputs: [CardanoTransferOutput(
+                amount: amount,
+                recipient: address,
+                recipientLovelace: recipientLovelace,
+                token: token
+            )]
+        )
+    }
+
+    /// Builds one transaction paying every output, in order, from `sender`'s UTxOs.
+    public func buildTransfer(sender: CardanoAccountDescriptor, outputs: [CardanoTransferOutput]) async throws -> Data {
+        guard !outputs.isEmpty else {
+            throw WalletKitError.signingFailed(reason: "Cardano transfer has no outputs.")
+        }
+
+        guard outputs.allSatisfy({ $0.recipient.network == sender.network }) else {
+            throw WalletKitError.invalidAddress(reason: "Cardano sender and recipient networks differ.")
+        }
+
+        return try JSONEncoder().encode(CardanoUnsignedTransaction(try await client.buildTransfer(sender, outputs: outputs)))
+    }
+}
+
+/// One payment of a Cardano transfer: ADA, or a native asset with the ADA it carries.
+public struct CardanoTransferOutput: Equatable, Sendable {
+    /// Lovelace for ADA; the asset's quantity otherwise.
+    public let amount: BigUInt
+    public let recipient: CardanoAddress
+    /// The lovelace carried by a native-asset output; ignored for ADA.
+    public let recipientLovelace: UInt64?
+    /// The native asset unit (policy id and hex name), or `nil` for ADA.
+    public let token: String?
+
+    public init(amount: BigUInt, recipient: CardanoAddress, recipientLovelace: UInt64? = nil, token: String? = nil) {
+        self.amount = amount
+        self.recipient = recipient
+        self.recipientLovelace = recipientLovelace
+        self.token = token
+    }
+
+    func ffi() throws -> CardanoTransferOutputFfi {
+        guard amount <= BigUInt(UInt64.max) else {
+            throw BlockchainTransactionBuilderError.amountTooLarge
+        }
+
+        guard let token else {
+            return CardanoTransferOutputFfi(address: recipient.string, lovelace: amount.description, token: nil)
+        }
+
+        guard let asset = CardanoAssetId(unit: token) else {
+            throw WalletKitError.invalidAddress(reason: "Invalid Cardano asset identifier")
+        }
+
+        return CardanoTransferOutputFfi(
+            address: recipient.string,
+            lovelace: String(recipientLovelace ?? 0),
+            token: asset.ffi(quantity: amount.description)
+        )
     }
 }
