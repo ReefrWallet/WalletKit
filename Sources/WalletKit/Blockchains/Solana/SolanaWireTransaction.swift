@@ -282,6 +282,8 @@ public struct SolanaWireTransaction: Equatable, Sendable {
 
     public var messageBytes: Data { parsedMessage.messageBytes }
 
+    public var recentBlockhash: Data { parsedMessage.recentBlockhash }
+
     public var version: SolanaMessageVersion { parsedMessage.version }
 
     public var header: SolanaMessageHeader { parsedMessage.header }
