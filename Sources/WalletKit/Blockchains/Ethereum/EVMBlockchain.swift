@@ -315,7 +315,7 @@ public extension EVMBlockchain {
         case .monad: "Monad"
         case .optimism: "Optimism"
         case .polygon: "Polygon"
-        case .robinhood: "Robinhood Chain"
+        case .robinhood: "Robinhood"
         case .unichain: "Unichain"
         }
     }
