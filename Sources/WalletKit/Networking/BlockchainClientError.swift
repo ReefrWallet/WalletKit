@@ -80,6 +80,7 @@ extension BlockchainClientError {
         case let TransportError.status(reply) where reply.status >= 500: Self.serverError(status: reply.status)
         case let TransportError.status(reply):
             Self.invalidResponse(reason: "HTTP \(reply.status): \(reply.excerpt)")
+        case let error as ConnectionFailure where error.isCancellation: CancellationError()
         case let error as ConnectionFailure: Self.transportError(reason: error.reason)
         case let error as JSONRPCError:
             error.quota.map {
@@ -100,6 +101,8 @@ extension BlockchainClientError {
 
 /// No connection could be made, so nothing was sent.
 struct ConnectionFailure: Error {
+    /// Whether the caller gave up, rather than the server.
+    var isCancellation = false
     let reason: String
 }
 

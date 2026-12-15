@@ -25,8 +25,13 @@ import RequestPool
 actor ElectrumConnection {
     private enum ConnectionState {
         case idle
-        case connecting([CheckedContinuation<Void, Error>])
+        case connecting([Int: CheckedContinuation<Void, Error>])
         case ready
+    }
+
+    private struct PendingResponse {
+        let continuation: CheckedContinuation<Any, Error>
+        let deadline: Task<Void, Error>
     }
 
     private struct Subscriber {
@@ -38,12 +43,16 @@ actor ElectrumConnection {
     private let port: NWEndpoint.Port
     private let useTLS: Bool
     private let endpoint: RequestEndpoint
+    private let connectTimeout: Duration
+    private let responseTimeout: Duration
     private let sendOverride: (@Sendable (String, [Any]) async throws -> Any)?
     private var connection: NWConnection?
     private var state: ConnectionState = .idle
+    private var connectDeadline: Task<Void, Error>?
+    private var lastReceived: ContinuousClock.Instant?
     private var receiveBuffer = Data()
-    private var nextRequestId = 0
-    private var pendingResponses: [Int: CheckedContinuation<Any, Error>] = [:]
+    private var nextId = 0
+    private var pendingResponses: [Int: PendingResponse] = [:]
     private var subscribers: [String: [UUID: Subscriber]] = [:]
 
     /// - Parameters:
@@ -51,10 +60,15 @@ actor ElectrumConnection {
     ///   - port: The Electrum server's port.
     ///   - useTLS: Whether to connect over TLS (`ssl://`) rather than
     ///     plain TCP (`tcp://`).
+    ///   - connectTimeout: How long connecting may take, TLS included.
+    ///   - responseTimeout: How long the server may take to answer a
+    ///     request. Until then the request occupies a slot of the pool.
     init(
         host: String,
         port: UInt16,
         useTLS: Bool,
+        connectTimeout: Duration = .seconds(15),
+        responseTimeout: Duration = .seconds(30),
         sendOverride: (@Sendable (String, [Any]) async throws -> Any)? = nil
     ) {
         guard let endpointPort = NWEndpoint.Port(rawValue: port) else {
@@ -65,6 +79,8 @@ actor ElectrumConnection {
         self.port = endpointPort
         self.useTLS = useTLS
         endpoint = KnownEndpoints.electrum(host: host, port: port)
+        self.connectTimeout = connectTimeout
+        self.responseTimeout = responseTimeout
         self.sendOverride = sendOverride
     }
 
@@ -76,40 +92,32 @@ actor ElectrumConnection {
     /// ready to send/receive. Safe to call repeatedly — a second call
     /// while connecting joins the same wait; a call once ready returns
     /// immediately; a call after the connection dropped opens a new one.
+    ///
+    /// Cancelling a call leaves the connection attempt to the others.
     func connect() async throws {
-        switch state {
-        case .ready:
+        if case .ready = state {
             return
-        case .connecting:
+        }
+
+        if case .idle = state {
+            open()
+        }
+
+        let id = makeId()
+
+        try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                if case var .connecting(waiters) = state {
-                    waiters.append(continuation)
-                    state = .connecting(waiters)
-                } else {
+                guard case var .connecting(waiters) = state else {
                     continuation.resume(throwing: BlockchainClientError.transportError(reason: "connection reset"))
+                    return
                 }
+
+                waiters[id] = continuation
+                state = .connecting(waiters)
             }
-
-            return
-        case .idle:
-            break
+        } onCancel: {
+            Task { await self.cancelConnectWaiter(id) }
         }
-
-        let connection = NWConnection(host: host, port: port, using: useTLS ? .tls : .tcp)
-        let connectionId = ObjectIdentifier(connection)
-        self.connection = connection
-        receiveBuffer.removeAll()
-
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            state = .connecting([continuation])
-            connection.stateUpdateHandler = { [weak self] newState in
-                Task { await self?.handleStateChange(newState, of: connectionId) }
-            }
-
-            connection.start(queue: .global(qos: .userInitiated))
-        }
-
-        receiveNext()
     }
 
     /// Sends a single JSON-RPC request, which must not change anything, and
@@ -165,17 +173,16 @@ actor ElectrumConnection {
     private func send(method: String, params: [Any]) async throws -> Any {
         do {
             try await connect()
+            try Task.checkCancellation()
         } catch {
-            throw ConnectionFailure(reason: error.localizedDescription)
+            throw ConnectionFailure(isCancellation: error is CancellationError, reason: error.localizedDescription)
         }
 
         guard let connection else {
             throw ConnectionFailure(reason: "connection reset")
         }
 
-        let id = nextRequestId
-        nextRequestId += 1
-
+        let id = makeId()
         let payload: [String: Any] = ["id": id, "method": method, "params": params]
         var framed: Data
         do {
@@ -186,17 +193,22 @@ actor ElectrumConnection {
 
         framed.append(0x0A)
 
-        return try await withCheckedThrowingContinuation { continuation in
-            pendingResponses[id] = continuation
-            connection.send(content: framed, completion: .contentProcessed { [weak self] error in
-                guard let error else {
-                    return
-                }
+        // Cancelled or timed out, the server may still have the request. Its late reply is ignored.
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                pendingResponses[id] = PendingResponse(continuation: continuation, deadline: responseDeadline(for: id))
 
-                Task {
-                    await self?.failPending(id: id, error: error)
-                }
-            })
+                connection.send(content: framed, completion: .contentProcessed { [weak self] error in
+                    guard let error else {
+                        return
+                    }
+
+                    let failure = BlockchainClientError.transportError(reason: error.localizedDescription)
+                    Task { await self?.settle(id, .failure(failure)) }
+                })
+            }
+        } onCancel: {
+            Task { await self.settle(id, .failure(CancellationError())) }
         }
     }
 
@@ -233,6 +245,72 @@ actor ElectrumConnection {
 
     // MARK: - Private
 
+    private func makeId() -> Int {
+        defer { nextId += 1 }
+        return nextId
+    }
+
+    /// Starts connecting, for callers about to wait in `state`.
+    private func open() {
+        let connection = NWConnection(host: host, port: port, using: useTLS ? .tls : .tcp)
+        let connectionId = ObjectIdentifier(connection)
+        self.connection = connection
+        receiveBuffer.removeAll()
+        state = .connecting([:])
+
+        connectDeadline = Task { [weak self, connectTimeout] in
+            try await Task.sleep(for: connectTimeout)
+            await self?.connectTimedOut(connectionId)
+        }
+
+        connection.stateUpdateHandler = { [weak self] newState in
+            Task { await self?.handleStateChange(newState, of: connectionId) }
+        }
+
+        connection.start(queue: .global(qos: .userInitiated))
+    }
+
+    private func cancelConnectWaiter(_ id: Int) {
+        guard case var .connecting(waiters) = state, let waiter = waiters.removeValue(forKey: id) else {
+            return
+        }
+
+        state = .connecting(waiters)
+        waiter.resume(throwing: CancellationError())
+    }
+
+    private func connectTimedOut(_ connectionId: ObjectIdentifier) {
+        guard isCurrent(connectionId), case .connecting = state else {
+            return
+        }
+
+        reset(BlockchainClientError.transportError(reason: "timed out connecting"))
+    }
+
+    private func responseDeadline(for id: Int) -> Task<Void, Error> {
+        let sentAt = ContinuousClock.now
+
+        return Task { [weak self, responseTimeout] in
+            try await Task.sleep(for: responseTimeout)
+            await self?.responseTimedOut(id, sentAt: sentAt)
+        }
+    }
+
+    /// A connection that brought nothing since the request is taken for dead, so that the next call reconnects.
+    private func responseTimedOut(_ id: Int, sentAt: ContinuousClock.Instant) {
+        guard pendingResponses[id] != nil else {
+            return
+        }
+
+        let error = BlockchainClientError.transportError(reason: "the server didn't answer in time")
+
+        if let lastReceived, lastReceived >= sentAt {
+            settle(id, .failure(error))
+        } else {
+            reset(error)
+        }
+    }
+
     private func isCurrent(_ connectionId: ObjectIdentifier) -> Bool {
         connection.map(ObjectIdentifier.init) == connectionId
     }
@@ -249,8 +327,10 @@ actor ElectrumConnection {
                 return
             }
 
+            connectDeadline?.cancel()
             state = .ready
-            for waiter in waiters { waiter.resume() }
+            receiveNext()
+            for waiter in waiters.values { waiter.resume() }
 
         case let .failed(nwError):
             reset(BlockchainClientError.transportError(reason: nwError.localizedDescription))
@@ -276,14 +356,15 @@ actor ElectrumConnection {
     private func reset(_ error: Error) {
         let previous = connection
         connection = nil
+        connectDeadline?.cancel()
 
         if case let .connecting(waiters) = state {
-            for waiter in waiters { waiter.resume(throwing: error) }
+            for waiter in waiters.values { waiter.resume(throwing: error) }
         }
 
         state = .idle
         receiveBuffer.removeAll()
-        failAllPending(error)
+        for id in Array(pendingResponses.keys) { settle(id, .failure(error)) }
 
         let dropped = subscribers.values.flatMap(\.values)
         subscribers.removeAll()
@@ -292,20 +373,14 @@ actor ElectrumConnection {
         previous?.cancel()
     }
 
-    private func failPending(id: Int, error: Error) {
-        guard let continuation = pendingResponses.removeValue(forKey: id) else {
+    /// Ends request `id`, unless it already has.
+    private func settle(_ id: Int, _ result: Result<Any, Error>) {
+        guard let response = pendingResponses.removeValue(forKey: id) else {
             return
         }
 
-        continuation.resume(throwing: BlockchainClientError.transportError(reason: error.localizedDescription))
-    }
-
-    private func failAllPending(_ error: Error) {
-        for (_, continuation) in pendingResponses {
-            continuation.resume(throwing: error)
-        }
-
-        pendingResponses.removeAll()
+        response.deadline.cancel()
+        response.continuation.resume(with: result)
     }
 
     private func receiveNext() {
@@ -328,6 +403,7 @@ actor ElectrumConnection {
         }
 
         if let data, !data.isEmpty {
+            lastReceived = .now
             receiveBuffer.append(data)
             processBufferedLines()
         }
@@ -363,10 +439,6 @@ actor ElectrumConnection {
         }
 
         if let id = object["id"] as? Int {
-            guard let continuation = pendingResponses.removeValue(forKey: id) else {
-                return
-            }
-
             if let errorObject = object["error"] as? [String: Any] {
                 let code = errorObject["code"] as? Int ?? 0
                 let message = errorObject["message"] as? String ?? "\(errorObject)"
@@ -375,16 +447,16 @@ actor ElectrumConnection {
                     ? .rpcError(code: code, message: message)
                     : .quotaExceeded(code: code, message: message, retryAfter: nil)
 
-                continuation.resume(throwing: error)
+                settle(id, .failure(error))
                 return
             }
 
             guard let result = object["result"] else {
-                continuation.resume(throwing: BlockchainClientError.invalidResponse(reason: "response missing result"))
+                settle(id, .failure(BlockchainClientError.invalidResponse(reason: "response missing result")))
                 return
             }
 
-            continuation.resume(returning: result)
+            settle(id, .success(result))
         } else if let method = object["method"] as? String, let methodSubscribers = subscribers[method] {
             let params = object["params"] ?? [Any]()
             for subscriber in methodSubscribers.values { subscriber.onNotification(params) }
