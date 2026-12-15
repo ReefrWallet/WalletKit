@@ -1,5 +1,6 @@
 import BigInt
 import Foundation
+import RequestPoolTestServer
 import Testing
 @testable import WalletKit
 
@@ -286,6 +287,80 @@ struct EthereumRPCClientTests {
 
         #expect(allowances.isEmpty)
         #expect(stub.capturedBody == nil)
+    }
+
+    // MARK: - Multicall fallbacks
+
+    /// Reads that fall back to a JSON-RPC batch when Multicall3 fails.
+    private static let multicallReads: [@Sendable (EthereumRPCClient) async throws -> Void] = [
+        { _ = try await $0.erc20Balances(tokens: [someAddress, someOtherAddress], owner: someAddress) },
+        { _ = try await $0.batchedCalls([(someAddress, Data()), (someOtherAddress, Data())], chunkSize: 10) }
+    ]
+
+    /// Runs read `index` and returns its error and the size of each request.
+    private func multicallRead(
+        _ index: Int,
+        replying reply: @escaping @Sendable (TestRequest) -> TestReply,
+        cancelling: Bool = false
+    ) async throws -> (error: (any Error)?, calls: [String]) {
+        let requests = CallLog()
+
+        return try await withServer(handler: { request in
+            requests.record("\(request.rpcCallCount)")
+            return reply(request)
+        }, body: { fixture in
+            let task = Task {
+                try await fixture.run { try await Self.multicallReads[index](EthereumRPCClient(endpoint: fixture.url)) }
+            }
+
+            while cancelling, requests.calls.isEmpty {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+
+            if cancelling {
+                task.cancel()
+            }
+
+            do {
+                try await task.value
+                return (nil, requests.calls)
+            } catch {
+                return (error, requests.calls)
+            }
+        })
+    }
+
+    @Test(arguments: [0, 1])
+    func aFailedMulticallFallsBackToABatch(read: Int) async throws {
+        let outcome = try await multicallRead(read, replying: { request in
+            request.rpcCallCount == 1
+                ? .rpcError(code: 3, message: "execution reverted", to: request)
+                : .rpcResult(#""0x""#, to: request)
+        })
+
+        #expect(outcome.error == nil)
+        #expect(outcome.calls == ["1", "2"])
+    }
+
+    @Test(arguments: [0, 1])
+    func aMulticallRefusedForQuotaIsNotFollowedByABatch(read: Int) async throws {
+        let outcome = try await multicallRead(read, replying: { _ in .throttled() })
+
+        #expect(outcome.error?.isQuotaExceeded == true)
+        // The Multicall itself is retried.
+        #expect(outcome.calls == ["1", "1", "1", "1"])
+    }
+
+    @Test(arguments: [0, 1])
+    func aCancelledMulticallIsNotFollowedByABatch(read: Int) async throws {
+        let outcome = try await multicallRead(
+            read,
+            replying: { TestReply.rpcResult(#""0x""#, to: $0).delayed(by: .seconds(30)) },
+            cancelling: true
+        )
+
+        #expect(outcome.error is CancellationError)
+        #expect(outcome.calls == ["1"])
     }
 
     // MARK: - erc20TokenInfos
