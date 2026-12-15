@@ -191,6 +191,15 @@ struct CardanoClientTests {
         expectUnknown(error, fixture)
     }
 
+    @Test func aLookupNamingAnotherTransactionLeavesTheOutcomeUnknown() async throws {
+        let fixture = try spentInputsFixture(landed: false, lookup: .success(body: Data(#"{"hash":"01"}"#.utf8)))
+        let error = await #expect(throws: BroadcastError.self) {
+            try await fixture.client.broadcast(transaction: Data(), signature: fixture.signed)
+        }
+
+        expectUnknown(error, fixture)
+    }
+
     /// A dapp resubmitting a confirmed transaction still gets its hash back.
     @Test func aDappResubmissionOfAConfirmedTransactionReturnsItsHash() async throws {
         let raw = Data([0x84, 0xA3, 0x00, 0x80, 0x01, 0x80, 0x02, 0x00, 0xA0, 0xF5, 0xF6])

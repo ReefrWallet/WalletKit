@@ -155,11 +155,17 @@ public struct CardanoClient: BlockchainClientProtocol, Sendable {
     /// tell a landed transaction from a rejected one without it.
     private func isOnChain(_ hash: String) async throws -> Bool {
         do {
-            let _: TransactionExists = try await get("txs/\(hash)")
+            try await requireOnChain(hash)
             return true
         } catch HTTPError.notFound {
             return false
         }
+    }
+
+    /// Throws ``HTTPError/notFound`` if `hash` isn't on chain.
+    func requireOnChain(_ hash: String) async throws {
+        let transaction: TransactionExists = try await get("txs/\(hash)")
+        try requireMatch(transaction.hash, hash)
     }
 
     private static func looksLikeAlreadySubmitted(_ message: String) -> Bool {

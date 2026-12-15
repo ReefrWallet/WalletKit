@@ -411,7 +411,7 @@ extension CardanoClient {
         inputs: [CardanoSpentInput] = []
     ) async throws -> CardanoSubmissionState {
         do {
-            let _: TransactionExists = try await get("txs/\(hash)")
+            try await requireOnChain(hash)
             return .confirmed
         } catch HTTPError.notFound {
             // A different transaction consuming an input means it can't land, however long is left. The
@@ -434,7 +434,7 @@ extension CardanoClient {
 
             // Looked again after the tip read so a landing in between isn't missed.
             do {
-                let _: TransactionExists = try await get("txs/\(hash)")
+                try await requireOnChain(hash)
                 return .confirmed
             } catch HTTPError.notFound {
                 return .expired
