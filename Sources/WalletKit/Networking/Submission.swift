@@ -133,14 +133,18 @@ extension Submission.Verdict {
     /// Accepted if the server's reply names the transaction. Other successful replies prove nothing: a proxy or a
     /// sign-in page also answers with HTTP 200.
     static func acknowledged(_ reported: String?, as identifier: String) throws -> Self {
-        guard
-            let reported = reported?.trimmingCharacters(in: .whitespacesAndNewlines),
-            reported.caseInsensitiveCompare(identifier) == .orderedSame
-        else {
-            throw BlockchainClientError.invalidResponse(reason: "The reply doesn't confirm the transaction.")
-        }
-
+        try requireMatch(reported, identifier)
         return .accepted
+    }
+}
+
+/// Throws unless `reported`, from a server's reply, is the hexadecimal `identifier`.
+func requireMatch(_ reported: String?, _ identifier: String) throws {
+    guard
+        let reported = reported?.trimmingCharacters(in: .whitespacesAndNewlines),
+        reported.caseInsensitiveCompare(identifier) == .orderedSame
+    else {
+        throw BlockchainClientError.invalidResponse(reason: "The reply doesn't confirm the transaction.")
     }
 }
 

@@ -271,21 +271,20 @@ public extension AptosClient {
         identifier: String,
         failure: BroadcastError
     ) async throws(BroadcastError) -> String {
-        let status: AptosTransactionStatus?
-
         do {
-            status = try await RequestChannel.ambient.withPriority(.critical) {
+            let status = try await RequestChannel.ambient.withPriority(.critical) {
                 try await transaction(byHash: identifier)
+            }
+
+            if let status {
+                try requireMatch(status.hash, identifier)
+                return identifier
             }
         } catch {
             throw .outcomeUnknown(identifier: identifier, reason: error)
         }
 
-        guard status != nil else {
-            throw failure
-        }
-
-        return identifier
+        throw failure
     }
 }
 

@@ -275,6 +275,23 @@ struct SubmissionTests {
         #expect(outcome.attempts.count == 1)
     }
 
+    @Test(arguments: [false, true])
+    func anAptosLookupNamingAnotherTransactionLeavesTheOutcomeUnknown(isAfterALostReply: Bool) async throws {
+        let chain = try #require(SubmissionCase.all.first { $0.name == "Aptos" })
+        let refusal: SubmissionCase.Reply = { request in
+            request.method == "GET"
+                ? TestReply(body: #"{"hash":"0x01","type":"user_transaction","success":true}"#)
+                : SubmissionCase.usedSequenceNumber
+        }
+
+        let outcome = try await broadcast(
+            chain,
+            replies: isAfterALostReply ? [{ _ in .unavailable() }, refusal] : [refusal]
+        )
+
+        #expect(outcome.error?.unknownIdentifier == chain.identifier)
+    }
+
     @Test func anAptosLookupThatFailsLeavesTheOutcomeUnknown() async throws {
         let chain = try #require(SubmissionCase.all.first { $0.name == "Aptos" })
         let outcome = try await broadcast(chain, replies: [{ request in
