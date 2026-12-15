@@ -277,7 +277,7 @@ private struct HistoryBitcoinBackend: BitcoinBackend {
         1
     }
 
-    func submit(rawTransaction: Data, log: AttemptLog) async throws -> Submission.Verdict {
+    func submit(rawTransaction: Data, identifier: String, log: AttemptLog) async throws -> Submission.Verdict {
         throw WalletKitError.unsupportedFeature
     }
 

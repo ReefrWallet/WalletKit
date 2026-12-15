@@ -238,9 +238,9 @@ public extension AptosClient {
             translate: Self.translated
         )
 
-        return try await submission.run { log in
-            do {
-                _ = try await send(
+        do {
+            return try await submission.run { log in
+                let reply = try await send(
                     request(
                         url("transactions"),
                         contentType: Self.signedTransactionContentType,
@@ -249,12 +249,43 @@ public extension AptosClient {
                     replay: .submission,
                     log: log
                 )
-            } catch let TransportError.status(reply) where Self.isDuplicate(reply) {
-                // An earlier attempt was accepted.
+
+                let accepted = try? JSONDecoder().decode(SubmittedTransactionResponse.self, from: reply)
+                return try .acknowledged(accepted?.hash, as: submission.identifier)
+            }
+        } catch {
+            guard
+                case let AptosHTTPError.rejected(_, code?, _) = error.underlying,
+                Self.usedSequenceNumberCodes.contains(code)
+            else {
+                throw error
             }
 
-            return .accepted
+            return try await settleUsedSequenceNumber(identifier: submission.identifier, failure: error)
         }
+    }
+
+    /// Another transaction may have used the sequence number, so only finding this one proves that it was
+    /// accepted. Otherwise `failure` stands: a rejection, or unknown after an attempt that may have landed.
+    private func settleUsedSequenceNumber(
+        identifier: String,
+        failure: BroadcastError
+    ) async throws(BroadcastError) -> String {
+        let status: AptosTransactionStatus?
+
+        do {
+            status = try await RequestChannel.ambient.withPriority(.critical) {
+                try await transaction(byHash: identifier)
+            }
+        } catch {
+            throw .outcomeUnknown(identifier: identifier, reason: error)
+        }
+
+        guard status != nil else {
+            throw failure
+        }
+
+        return identifier
     }
 }
 
@@ -405,6 +436,10 @@ private struct AccountResponse: Decodable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         sequenceNumber = try container.decodeNumericString(forKey: .sequenceNumber)
     }
+}
+
+private struct SubmittedTransactionResponse: Decodable {
+    let hash: String
 }
 
 private struct UserTransactionResponse: Decodable {

@@ -80,7 +80,7 @@ extension BitcoinClient: BlockchainClientProtocol {
         let identifier = try preparingBroadcast { try identifier(transaction: transaction, signature: signature) }
 
         return try await Submission(identifier: identifier).run { log in
-            try await backend.submit(rawTransaction: signature, log: log)
+            try await backend.submit(rawTransaction: signature, identifier: identifier, log: log)
         }
     }
 

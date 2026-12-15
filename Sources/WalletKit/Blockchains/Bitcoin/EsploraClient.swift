@@ -131,25 +131,30 @@ struct EsploraClient: Sendable {
         return height
     }
 
-    /// `POST /tx` — broadcasts `rawTransactionHex` (lowercase hex).
-    func submit(rawTransactionHex: String, log: AttemptLog) async throws -> Submission.Verdict {
+    /// `POST /tx` — broadcasts `rawTransactionHex` (lowercase hex), whose txid is `identifier`.
+    func submit(
+        rawTransactionHex: String,
+        identifier: String,
+        log: AttemptLog
+    ) async throws -> Submission.Verdict {
         var request = URLRequest(url: endpoint.appending(path: "tx"))
         request.httpBody = Data(rawTransactionHex.utf8)
         request.httpMethod = "POST"
 
         do {
-            _ = try await RequestChannel.ambient.send(
+            let reply = try await RequestChannel.ambient.send(
                 request,
                 to: KnownEndpoints.rest(endpoint),
                 replay: .submission,
                 session: session,
                 log: log
             )
+
+            return try .acknowledged(String(data: reply.data, encoding: .utf8), as: identifier)
         } catch let TransportError.status(reply) where BitcoinClient.isDuplicate(reply.excerpt) {
             // The server has it from an earlier broadcast.
+            return .accepted
         }
-
-        return .accepted
     }
 
     // MARK: - Private helpers

@@ -77,10 +77,11 @@ struct CardanoClientTests {
     }
 
     @Test func broadcastPostsTheSignedCborAndReturnsItsBodyHash() async throws {
-        let stub = StubURLProtocol.makeSession(response: .success(body: Data("\"submitted-tx-id\"\n".utf8)))
+        let hash = try signedHash()
+        let stub = StubURLProtocol.makeSession(response: .success(body: Data("\"\(hash)\"\n".utf8)))
         let client = CardanoClient(endpoint: endpoint, projectId: "project-id", session: stub.urlSession)
 
-        #expect(try await client.broadcast(transaction: Data(), signature: Self.signed) == signedHash())
+        #expect(try await client.broadcast(transaction: Data(), signature: Self.signed) == hash)
         #expect(stub.capturedRequest?.url?.path == "/api/v0/tx/submit")
         #expect(stub.capturedRequest?.value(forHTTPHeaderField: "Content-Type") == "application/cbor")
         #expect(stub.capturedBody == Self.signed)

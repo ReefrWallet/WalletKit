@@ -81,7 +81,7 @@ struct EsploraClientTests {
     }
 
     @Test func broadcastPostsTheRawHexAndReturnsItsOwnTxid() async throws {
-        let stub = StubURLProtocol.makeSession(response: .success(body: Data("abc123txid".utf8)))
+        let stub = StubURLProtocol.makeSession(response: .success(body: Data(try txid().utf8)))
 
         #expect(try await broadcast(stub) == txid())
         #expect(stub.capturedBody == Data(minimalRawTransactionHex.utf8))

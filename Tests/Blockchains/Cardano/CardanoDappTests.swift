@@ -168,7 +168,7 @@ struct CardanoDappTests {
     @Test func submitPostsTheRawTransactionAndReturnsItsBodyHash() async throws {
         let (transaction, unsigned) = try await signedTransfer()
         let expected = try unsigned.transactionBodyHash().map { String(format: "%02x", $0) }.joined()
-        let stub = StubURLProtocol.makeSession(response: json("ignored-by-the-client"))
+        let stub = StubURLProtocol.makeSession(response: json("\"\(expected)\""))
 
         let result = try await client(stub).submit(rawTransaction: transaction)
 

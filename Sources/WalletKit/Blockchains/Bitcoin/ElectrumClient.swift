@@ -132,15 +132,20 @@ struct ElectrumClient: Sendable {
         return try Data(hexString: hex)
     }
 
-    /// `blockchain.transaction.broadcast`.
-    func submit(rawTransactionHex: String, log: AttemptLog) async throws -> Submission.Verdict {
+    /// `blockchain.transaction.broadcast` of a transaction whose txid is `identifier`.
+    func submit(
+        rawTransactionHex: String,
+        identifier: String,
+        log: AttemptLog
+    ) async throws -> Submission.Verdict {
         do {
-            try await connection.submit(rawTransactionHex: rawTransactionHex, log: log)
+            let txid = try await connection.submit(rawTransactionHex: rawTransactionHex, log: log)
+            // Old servers return bitcoind's refusal as the result.
+            return try .acknowledged(txid as? String, as: identifier)
         } catch let BlockchainClientError.rpcError(_, message) where BitcoinClient.isDuplicate(message) {
             // The server has it from an earlier broadcast.
+            return .accepted
         }
-
-        return .accepted
     }
 
     /// `blockchain.estimatefee` — BTC per kilobyte; converted to sat/vB.

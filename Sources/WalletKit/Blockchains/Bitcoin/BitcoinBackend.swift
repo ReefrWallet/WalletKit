@@ -131,7 +131,7 @@ protocol BitcoinBackend: Sendable {
 
     /// Broadcasts `rawTransaction` (a finalized, consensus-serialized
     /// transaction), for ``Submission``.
-    func submit(rawTransaction: Data, log: AttemptLog) async throws -> Submission.Verdict
+    func submit(rawTransaction: Data, identifier: String, log: AttemptLog) async throws -> Submission.Verdict
 
     /// Streams newly observed chain heads. Resolves immediately with
     /// ``WalletKitError/unsupportedFeature`` for a backend with no push

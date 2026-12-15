@@ -35,17 +35,27 @@ struct SubmissionCase: CustomTestStringConvertible, Sendable {
         { _ in TestReply(status: status, body: body) }
     }
 
+    static let usedSequenceNumber = TestReply(
+        status: 400,
+        body: #"{"message":"old","error_code":"sequence_number_too_old"}"#
+    )
+
     private static func url(_ string: String) -> URL { URL(string: string)! }
 
     private static let aptos: SubmissionCase = {
         let (unsigned, signature) = (Data([1, 2]), Data([3]))
         let offline = AptosClient(endpoint: url("http://localhost"), indexerURL: nil, apiKey: nil)
+        let hash = AptosClient.transactionHash(of: unsigned + signature)
+        let pending = #"{"hash":"\#(hash)","type":"pending_transaction"}"#
 
         return SubmissionCase(
             name: "Aptos",
-            identifier: AptosClient.transactionHash(of: unsigned + signature),
-            accepted: fixed(status: 202, #"{"hash":"0xabc"}"#),
-            duplicate: fixed(status: 400, #"{"message":"dup","error_code":"invalid_transaction_update"}"#),
+            identifier: hash,
+            accepted: fixed(status: 202, pending),
+            // The refusal alone proves nothing, so the client looks the hash up.
+            duplicate: { request in
+                request.method == "GET" ? TestReply(body: pending) : usedSequenceNumber
+            },
             rejected: fixed(status: 400, #"{"message":"bad","error_code":"vm_error","vm_error_code":1}"#),
             broadcast: { url throws(BroadcastError) in
                 try await AptosClient(endpoint: url, indexerURL: nil, apiKey: nil)
@@ -59,11 +69,12 @@ struct SubmissionCase: CustomTestStringConvertible, Sendable {
         // No inputs or outputs and no fee.
         let signed = Data([0x84, 0xA3, 0x00, 0x80, 0x01, 0x80, 0x02, 0x00, 0xA0, 0xF5, 0xF6])
         let offline = CardanoClient(endpoint: url("http://localhost"), projectId: nil)
+        let hash = try! cardanoTransactionHash(transaction: signed).bareHex
 
         return SubmissionCase(
             name: "Cardano",
-            identifier: try! cardanoTransactionHash(transaction: signed).bareHex,
-            accepted: fixed(#""hash""#),
+            identifier: hash,
+            accepted: fixed(#""\#(hash)""#),
             duplicate: fixed(status: 400, "Transaction already submitted"),
             rejected: fixed(status: 400, "FeeTooSmallUTxO"),
             broadcast: { url throws(BroadcastError) in
@@ -80,11 +91,12 @@ struct SubmissionCase: CustomTestStringConvertible, Sendable {
             + String(repeating: "00", count: 8) + "0000000000"
         let raw = try! Data(hexString: hex)
         let offline = BitcoinClient(esploraEndpoint: url("http://localhost"))
+        let txid = try! bitcoinDecodeTransaction(raw: raw).txid
 
         return SubmissionCase(
             name: "Esplora",
-            identifier: try! bitcoinDecodeTransaction(raw: raw).txid,
-            accepted: fixed("txid"),
+            identifier: txid,
+            accepted: fixed(txid),
             duplicate: fixed(status: 400, "txn-already-known"),
             rejected: fixed(status: 400, "bad-txns-inputs-missingorspent"),
             broadcast: { url throws(BroadcastError) in
@@ -185,7 +197,7 @@ private struct RedirectedTransport: TonTransport {
 
 @Suite(.timeLimit(.minutes(2)))
 struct SubmissionTests {
-    /// Broadcasts against a server that gives `replies` in order, repeating the last.
+    /// Broadcasts against a server that gives `replies` in order, repeating the last. `attempts` leaves out lookups.
     private func broadcast(
         _ chain: SubmissionCase,
         replies: [SubmissionCase.Reply]
@@ -197,9 +209,10 @@ struct SubmissionTests {
         }, body: { fixture in
             do {
                 let identifier = try await fixture.run { try await chain.broadcast(fixture.url) }
-                return (identifier, nil, await fixture.server.log)
+                return (identifier, nil, await fixture.server.log.filter { $0.method == "POST" })
             } catch {
-                return (nil, try #require(error as? BroadcastError), await fixture.server.log)
+                let attempts = await fixture.server.log.filter { $0.method == "POST" }
+                return (nil, try #require(error as? BroadcastError), attempts)
             }
         })
     }
@@ -211,6 +224,64 @@ struct SubmissionTests {
         #expect(outcome.identifier == chain.identifier)
         #expect(try chain.offlineIdentifier() == chain.identifier)
         #expect(outcome.attempts.map(\.priority) == ["critical"])
+    }
+
+    /// A proxy or a sign-in page also answers with HTTP 200.
+    @Test(arguments: SubmissionCase.all)
+    func anUnreadableReplyLeavesTheOutcomeUnknown(chain: SubmissionCase) async throws {
+        let page = TestReply(headers: ["Content-Type": "text/html"], body: "<html><title>Sign in</title></html>")
+
+        for reply in [page, TestReply(body: "")] {
+            let outcome = try await broadcast(chain, replies: [{ _ in reply }])
+
+            #expect(outcome.error?.unknownIdentifier == chain.identifier)
+            #expect(outcome.attempts.count == 1)
+        }
+    }
+
+    @Test(arguments: [
+        ("Aptos", #"{"hash":"0x01"}"#), ("Aptos", #"{"message":"ok"}"#), ("Cardano", #""01""#),
+        ("Cardano", #"{"error":"x"}"#), ("Esplora", "01")
+    ])
+    func aReplyNamingAnotherTransactionLeavesTheOutcomeUnknown(name: String, body: String) async throws {
+        let chain = try #require(SubmissionCase.all.first { $0.name == name })
+        let outcome = try await broadcast(chain, replies: [{ _ in TestReply(body: body) }])
+
+        #expect(outcome.error?.unknownIdentifier == chain.identifier)
+    }
+
+    /// Another transaction of the account may have used the sequence number.
+    @Test(arguments: [false, true])
+    func anAptosTransactionTheNodeDoesNotKnowWasNotAccepted(isAfterALostReply: Bool) async throws {
+        let chain = try #require(SubmissionCase.all.first { $0.name == "Aptos" })
+        let refusal: SubmissionCase.Reply = { request in
+            request.method == "GET" ? TestReply(status: 404, body: "{}") : SubmissionCase.usedSequenceNumber
+        }
+
+        let outcome = try await broadcast(
+            chain,
+            replies: isAfterALostReply ? [{ _ in .unavailable() }, refusal] : [refusal]
+        )
+
+        #expect(outcome.error?.isRejected == !isAfterALostReply)
+        #expect(outcome.error?.unknownIdentifier == (isAfterALostReply ? chain.identifier : nil))
+    }
+
+    @Test func anAptosTransactionTheNodeAlreadyHasIsAccepted() async throws {
+        let chain = try #require(SubmissionCase.all.first { $0.name == "Aptos" })
+        let outcome = try await broadcast(chain, replies: [try #require(chain.duplicate)])
+
+        #expect(outcome.identifier == chain.identifier)
+        #expect(outcome.attempts.count == 1)
+    }
+
+    @Test func anAptosLookupThatFailsLeavesTheOutcomeUnknown() async throws {
+        let chain = try #require(SubmissionCase.all.first { $0.name == "Aptos" })
+        let outcome = try await broadcast(chain, replies: [{ request in
+            request.method == "GET" ? TestReply(status: 500, body: "{}") : SubmissionCase.usedSequenceNumber
+        }])
+
+        #expect(outcome.error?.unknownIdentifier == chain.identifier)
     }
 
     @Test(arguments: SubmissionCase.all)

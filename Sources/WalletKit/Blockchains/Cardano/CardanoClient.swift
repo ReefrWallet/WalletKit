@@ -50,12 +50,12 @@ public struct CardanoClient: BlockchainClientProtocol, Sendable {
         do {
             return try await submission.run { log in
                 do {
-                    _ = try await send(request, replay: .submission, log: log)
+                    let reply = try await send(request, replay: .submission, log: log)
+                    return try .acknowledged(try? JSONDecoder().decode(String.self, from: reply), as: identifier)
                 } catch let TransportError.status(reply) where Self.looksLikeAlreadySubmitted(reply.text) {
                     // An earlier attempt landed.
+                    return .accepted
                 }
-
-                return .accepted
             }
         } catch {
             guard

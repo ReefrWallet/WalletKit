@@ -63,7 +63,7 @@ private actor MockBitcoinBackend: BitcoinBackend {
         feeRateSatPerVByte
     }
 
-    func submit(rawTransaction: Data, log: AttemptLog) async throws -> Submission.Verdict {
+    func submit(rawTransaction: Data, identifier: String, log: AttemptLog) async throws -> Submission.Verdict {
         broadcastedTransactions.append(rawTransaction)
         return .accepted
     }

@@ -119,8 +119,12 @@ struct EsploraBackend: BitcoinBackend {
         return value
     }
 
-    func submit(rawTransaction: Data, log: AttemptLog) async throws -> Submission.Verdict {
-        try await client.submit(rawTransactionHex: rawTransaction.bitcoinHexEncoded, log: log)
+    func submit(rawTransaction: Data, identifier: String, log: AttemptLog) async throws -> Submission.Verdict {
+        try await client.submit(
+            rawTransactionHex: rawTransaction.bitcoinHexEncoded,
+            identifier: identifier,
+            log: log
+        )
     }
 
     func currentHeight() async throws -> UInt64 {

@@ -64,12 +64,13 @@ struct AptosClientTests {
     }
 
     @Test func broadcastPostsBcsAndReturnsItsOwnHash() async throws {
+        let expected = AptosClient.transactionHash(of: Data([1, 2, 3]))
         let stub = StubURLProtocol.makeSession(
-            response: .success(statusCode: 202, body: Data(#"{"hash":"0xabc"}"#.utf8))
+            response: .success(statusCode: 202, body: Data(#"{"hash":"\#(expected)"}"#.utf8))
         )
 
         let hash = try await client(stub).broadcast(transaction: Data([1, 2]), signature: Data([3]))
-        #expect(hash == AptosClient.transactionHash(of: Data([1, 2, 3])))
+        #expect(hash == expected)
         #expect(stub.capturedRequest?.url?.path == "/v1/transactions")
 
         #expect(
@@ -77,15 +78,6 @@ struct AptosClientTests {
         )
 
         #expect(stub.capturedBody == Data([1, 2, 3]))
-    }
-
-    @Test func duplicateSubmissionRecoversTheLocalHash() async throws {
-        let body = #"{"message":"dup","error_code":"invalid_transaction_update","vm_error_code":null}"#
-        let stub = StubURLProtocol.makeSession(response: .success(statusCode: 400, body: Data(body.utf8)))
-        let signed = Data([1, 2, 3])
-
-        let hash = try await client(stub).broadcast(transaction: signed.prefix(2), signature: signed.suffix(1))
-        #expect(hash == AptosClient.transactionHash(of: signed))
     }
 
     @Test func otherRejectionsSurface() async throws {

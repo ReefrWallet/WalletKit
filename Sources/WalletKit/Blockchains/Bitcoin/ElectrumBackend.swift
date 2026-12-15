@@ -96,8 +96,12 @@ struct ElectrumBackend: BitcoinBackend {
         try await client.estimateFee(blocks: blocks)
     }
 
-    func submit(rawTransaction: Data, log: AttemptLog) async throws -> Submission.Verdict {
-        try await client.submit(rawTransactionHex: rawTransaction.bitcoinHexEncoded, log: log)
+    func submit(rawTransaction: Data, identifier: String, log: AttemptLog) async throws -> Submission.Verdict {
+        try await client.submit(
+            rawTransactionHex: rawTransaction.bitcoinHexEncoded,
+            identifier: identifier,
+            log: log
+        )
     }
 
     /// `blockchain.headers.subscribe` — idempotent to call repeatedly (it

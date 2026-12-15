@@ -18,16 +18,10 @@ enum AptosHTTPError: Swift.Error {
 extension AptosClient {
     static let signedTransactionContentType = "application/x.aptos.signed_transaction+bcs"
 
-    /// Node error codes for a duplicate of an already-accepted transaction.
-    static let alreadySubmittedCodes: Set<String> = [
+    /// Node error codes for a sequence number already used, by this transaction or another one.
+    static let usedSequenceNumberCodes: Set<String> = [
         "invalid_transaction_update", "sequence_number_too_old", "transaction_already_in_mempool"
     ]
-
-    /// Whether the node refused a transaction because it already has it.
-    static func isDuplicate(_ reply: HTTPReply) -> Bool {
-        (try? JSONDecoder().decode(NodeErrorResponse.self, from: reply.data))?.errorCode
-            .map(alreadySubmittedCodes.contains) ?? false
-    }
 
     func url(_ path: String) -> URL {
         path.isEmpty ? endpoint : endpoint.appending(path: path)

@@ -185,7 +185,7 @@ struct ElectrumReplayTests {
         return await broadcastFailure {
             try await isolated {
                 try await Submission(identifier: "txid").run { log in
-                    try await client.submit(rawTransactionHex: "00", log: log)
+                    try await client.submit(rawTransactionHex: "00", identifier: "txid", log: log)
                 }
             }
         }
@@ -210,6 +210,15 @@ struct ElectrumReplayTests {
 
         #expect(rejected?.isRejected == true)
         #expect(duplicate == nil)
+    }
+
+    /// Old servers return bitcoind's refusal as the result.
+    @Test func aBroadcastIsAcceptedOnlyIfTheReplyIsItsTxid() async throws {
+        let accepted = await broadcast(CallLog()) { _ in "txid" }
+        let other = await broadcast(CallLog()) { _ in "the transaction was rejected by network rules." }
+
+        #expect(accepted == nil)
+        #expect(other?.unknownIdentifier == "txid")
     }
 
     @Test func aBroadcastWithoutAConnectionWasNotSentAndALostOneIsUnknown() async throws {

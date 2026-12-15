@@ -126,8 +126,9 @@ actor ElectrumConnection {
     }
 
     /// Broadcasts a transaction. For ``Submission``, so errors aren't translated.
-    func submit(rawTransactionHex: String, log: AttemptLog) async throws {
-        _ = try await perform(
+    /// Returns the server's `result`.
+    func submit(rawTransactionHex: String, log: AttemptLog) async throws -> Any {
+        try await perform(
             method: "blockchain.transaction.broadcast",
             params: [rawTransactionHex],
             replay: .never,
