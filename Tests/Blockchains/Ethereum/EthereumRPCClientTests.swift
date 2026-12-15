@@ -351,6 +351,45 @@ struct EthereumRPCClientTests {
         #expect(outcome.calls == ["1", "1", "1", "1"])
     }
 
+    /// Fails the Multicall, then answers the batch with one balance of 7 and `error`.
+    private static func partialBatch(error: String) -> @Sendable (TestRequest) -> TestReply {
+        { request in
+            guard
+                request.rpcCallCount > 1,
+                let calls = try? JSONSerialization.jsonObject(with: request.body) as? [[String: Any]]
+            else {
+                return .rpcError(code: 3, message: "execution reverted", to: request)
+            }
+
+            let ids = calls.map { "\($0["id"] ?? "null")" }
+            return TestReply(body: """
+            [{"jsonrpc":"2.0","id":\(ids[0]),"result":"0x7"},{"jsonrpc":"2.0","id":\(ids[1]),"error":\(error)}]
+            """)
+        }
+    }
+
+    /// Without the refused token the result would look complete.
+    @Test(arguments: [0, 1])
+    func aQuotaRefusalOfOneBatchItemIsReported(read: Int) async throws {
+        let reply = Self.partialBatch(error: #"{"code":-32005,"message":"rate limit exceeded"}"#)
+        let outcome = try await multicallRead(read, replying: reply)
+
+        #expect(outcome.error?.isQuotaExceeded == true)
+    }
+
+    @Test func aTokenWhoseBalanceCallFailsIsLeftOut() async throws {
+        let reply = Self.partialBatch(error: #"{"code":3,"message":"execution reverted"}"#)
+
+        let balances = try await withServer(handler: reply, body: { fixture in
+            try await fixture.run {
+                try await EthereumRPCClient(endpoint: fixture.url)
+                    .erc20Balances(tokens: [someAddress, someOtherAddress], owner: someAddress)
+            }
+        })
+
+        #expect(balances == [someAddress.string: 7])
+    }
+
     @Test(arguments: [0, 1])
     func aCancelledMulticallIsNotFollowedByABatch(read: Int) async throws {
         let outcome = try await multicallRead(
