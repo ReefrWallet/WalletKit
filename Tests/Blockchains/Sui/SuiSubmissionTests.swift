@@ -37,6 +37,19 @@ struct SuiBroadcastPolicyTests {
         let unknown = SuiBroadcastPolicy.decision(for: CancellationError(), isOriginalSendInThisProcess: true)
         #expect(unknown == .keepPending)
     }
+
+    @Test
+    func aBroadcastErrorIsJudgedByWhatItProves() {
+        func decision(_ error: BroadcastError, isOriginal: Bool = true) -> SuiBroadcastDecision {
+            SuiBroadcastPolicy.decision(for: error, isOriginalSendInThisProcess: isOriginal)
+        }
+
+        #expect(decision(.notSent(CancellationError())) == .release)
+        #expect(decision(.notSent(CancellationError()), isOriginal: false) == .keepPending)
+        #expect(decision(.outcomeUnknown(identifier: "digest", reason: malformed)) == .keepPending)
+        #expect(decision(.rejected(malformed)) == .release)
+        #expect(decision(.rejected(stateful)) == .keepPending)
+    }
 }
 
 struct SuiSubmissionResolverTests {

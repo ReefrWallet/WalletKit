@@ -63,12 +63,13 @@ struct AptosClientTests {
         #expect(stub.capturedBody == Data([1, 4, 4]))
     }
 
-    @Test func broadcastPostsBcsAndReturnsTheNodeHash() async throws {
+    @Test func broadcastPostsBcsAndReturnsItsOwnHash() async throws {
         let stub = StubURLProtocol.makeSession(
             response: .success(statusCode: 202, body: Data(#"{"hash":"0xabc"}"#.utf8))
         )
 
-        #expect(try await client(stub).broadcast(transaction: Data([1, 2]), signature: Data([3])) == "0xabc")
+        let hash = try await client(stub).broadcast(transaction: Data([1, 2]), signature: Data([3]))
+        #expect(hash == AptosClient.transactionHash(of: Data([1, 2, 3])))
         #expect(stub.capturedRequest?.url?.path == "/v1/transactions")
 
         #expect(
@@ -91,8 +92,13 @@ struct AptosClientTests {
         let body = #"{"message":"bad","error_code":"vm_error","vm_error_code":1}"#
         let stub = StubURLProtocol.makeSession(response: .success(statusCode: 400, body: Data(body.utf8)))
 
-        await #expect(throws: AptosHTTPError.self) {
-            _ = try await client(stub).broadcast(transaction: Data([1]), signature: Data([2]))
+        let error = await #expect(throws: BroadcastError.self) {
+            try await client(stub).broadcast(transaction: Data([1]), signature: Data([2]))
+        }
+
+        guard case .rejected(is AptosHTTPError)? = error else {
+            Issue.record("expected .rejected, got \(String(describing: error))")
+            return
         }
     }
 

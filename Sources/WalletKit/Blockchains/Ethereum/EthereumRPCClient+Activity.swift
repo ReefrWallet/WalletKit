@@ -22,7 +22,7 @@ extension EthereumRPCClient {
             return []
         }
 
-        let nonces: [String?]
+        let nonces: [Result<String, any Swift.Error>]
 
         do {
             nonces = try await rpc.callBatch(
@@ -33,18 +33,20 @@ extension EthereumRPCClient {
             return try await sequentialActivity(of: addresses)
         }
 
-        var result: [Bool?] = try nonces.map { hex in
-            try hex.map { try parseQuantity($0) > 0 }
+        var result: [Bool?] = try nonces.map { nonce in
+            try nonce.value.map { try parseQuantity($0) > 0 }
         }
 
         let pending = result.indices.filter { result[$0] != true }
         let balances: [String?]
 
         do {
-            balances = try await rpc.callBatch(
+            let results: [Result<String, any Swift.Error>] = try await rpc.callBatch(
                 method: "eth_getBalance",
                 params: pending.map { [addresses[$0].string, "latest"] }
             )
+
+            balances = results.map(\.value)
         } catch let error as BlockchainClientError where error.isBatchRejection {
             balances = Array(repeating: nil, count: pending.count)
         }
@@ -76,7 +78,7 @@ private extension BlockchainClientError {
     var isBatchRejection: Bool {
         switch self {
         case .decodingFailed, .invalidResponse, .rpcError: true
-        case .quotaExceeded, .serverError, .transportError: false
+        case .interrupted, .notSent, .quotaExceeded, .serverError, .transportError: false
         }
     }
 }

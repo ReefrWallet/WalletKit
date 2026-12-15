@@ -1,7 +1,6 @@
-import Alamofire
 import BigInt
 import Foundation
-import Moya
+import RequestPool
 import WalletKitRust
 
 /// Blockfrost-backed read client for CIP-1852 Cardano accounts.
@@ -10,127 +9,117 @@ import WalletKitRust
 /// Transfer construction remains separate because it requires UTxO selection
 /// and CBOR witness assembly.
 ///
-/// Rate-limit handling (retrying 429/503 with backoff; no proactive pacing
-/// until Blockfrost's real plan/key-tier limit is confirmed — see
-/// ``RateGateRegistry``) comes from the shared registry, looked up by this
-/// client's own endpoint.
+/// Pacing and retries come from the shared request pool.
 public struct CardanoClient: BlockchainClientProtocol, Sendable {
     public typealias Address = CardanoAccountDescriptor
 
     let endpoint: URL
     let projectId: String?
-    private let session: URLSession
+    private let session: URLSession?
 
-    public init(endpoint: URL, projectId: String?, session: URLSession = .shared) {
+    public init(endpoint: URL, projectId: String?, session: URLSession? = nil) {
         self.endpoint = endpoint
         self.projectId = projectId?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.session = session
     }
 
-    public func broadcast(transaction: Data, signature: Data) async throws -> String {
-        guard !signature.isEmpty else {
-            throw WalletKitError.signingFailed(reason: "Cardano transaction CBOR is empty.")
+    /// - Parameters:
+    ///   - transaction: Not used.
+    ///   - signature: The complete signed CBOR.
+    public func broadcast(transaction: Data, signature: Data) async throws(BroadcastError) -> String {
+        try await submit(rawTransaction: signature)
+    }
+
+    /// The hash of the transaction body in `signature`, the complete signed CBOR.
+    public func identifier(transaction: Data, signature: Data) throws -> String {
+        try Self.identifier(of: signature)
+    }
+
+    /// Submits a complete signed transaction and returns its ID, the hash of its original body bytes.
+    public func submit(rawTransaction: Data) async throws(BroadcastError) -> String {
+        let (identifier, request) = try preparingBroadcast {
+            (try Self.identifier(of: rawTransaction), try submitRequest(rawTransaction))
         }
 
-        guard let projectId, !projectId.isEmpty else {
-            throw WalletKitError.internalError(message: "Set a Blockfrost project ID before using Cardano.")
-        }
+        let submission = Submission(
+            identifier: identifier,
+            throttlingIsRefusal: KnownEndpoints.isBlockfrost(endpoint),
+            translate: { Self.translated($0, path: "tx/submit") }
+        )
 
         do {
-            let data = try await requestData(
-                .submit(endpoint: endpoint, projectId: projectId, cbor: signature),
-                path: "tx/submit"
-            )
+            return try await submission.run { log in
+                do {
+                    _ = try await send(request, replay: .submission, log: log)
+                } catch let TransportError.status(reply) where Self.looksLikeAlreadySubmitted(reply.text) {
+                    // An earlier attempt landed.
+                }
 
-            // Blockfrost answers with the hash as a JSON string.
-            guard let identifier = String(data: data, encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\""))),
-                !identifier.isEmpty else {
-                throw WalletKitError.internalError(message: "Blockfrost returned no Cardano transaction ID.")
+                return .accepted
+            }
+        } catch {
+            guard
+                case let WalletKitError.internalError(message) = error.underlying,
+                Self.looksLikeSpentInputs(message)
+            else {
+                throw error
             }
 
-            return identifier
-        } catch let WalletKitError.internalError(message) where Self.looksLikeAlreadySubmitted(message) {
-            // A 429/503 retry can land on this after the first attempt
-            // actually landed. The canonical tx hash is the *unsigned*
-            // transaction body's hash — not the complete signed CBOR,
-            // which also includes the witness set — recovered from
-            // `transaction`, the JSON-encoded `CardanoUnsignedTransaction`
-            // envelope `CardanoTransactionBuilder` produced, instead of
-            // trusting a possibly-inconsistent second response.
-            let unsigned = try JSONDecoder().decode(CardanoUnsignedTransaction.self, from: transaction)
-            return try unsigned.transactionBodyHash().map { String(format: "%02x", $0) }.joined()
-        } catch let WalletKitError.internalError(message) where Self.looksLikeSpentInputs(message) {
-            let unsigned = try JSONDecoder().decode(CardanoUnsignedTransaction.self, from: transaction)
-            let hash = try unsigned.transactionBodyHash().map { String(format: "%02x", $0) }.joined()
-
-            return try await settleSpentInputs(
-                hash: hash,
-                inputs: unsigned.inputs.map { ($0.txHash, $0.outputIndex) },
-                message: message
-            )
+            return try await settleSpentInputs(of: rawTransaction, identifier: identifier, failure: error)
         }
     }
 
-    /// Submits a complete, signed dapp transaction (CIP-30 `submitTx`) and
-    /// returns its ID, the hash of its original body bytes.
-    public func submit(rawTransaction: Data) async throws -> String {
+    private static func identifier(of rawTransaction: Data) throws -> String {
         guard !rawTransaction.isEmpty else {
             throw WalletKitError.signingFailed(reason: "Cardano transaction CBOR is empty.")
         }
 
-        guard let projectId, !projectId.isEmpty else {
-            throw WalletKitError.internalError(message: "Set a Blockfrost project ID before using Cardano.")
-        }
-
-        let identifier = try remappingWalletKitError { try cardanoTransactionHash(transaction: rawTransaction) }
+        return try remappingWalletKitError { try cardanoTransactionHash(transaction: rawTransaction) }
             .map { String(format: "%02x", $0) }
             .joined()
+    }
 
-        do {
-            _ = try await requestData(
-                .submit(endpoint: endpoint, projectId: projectId, cbor: rawTransaction),
-                path: "tx/submit"
-            )
-        } catch let WalletKitError.internalError(message) where Self.looksLikeAlreadySubmitted(message) {
-            // The first attempt of a retried request already landed.
-        } catch let WalletKitError.internalError(message) where Self.looksLikeSpentInputs(message) {
-            // A dapp resubmitting a confirmed transaction, or spending what another transaction spent.
-            let decoded = try remappingWalletKitError { try cardanoDecodeTransaction(transaction: rawTransaction) }
-
-            _ = try await settleSpentInputs(
-                hash: identifier,
-                inputs: decoded.inputs.map { ($0.txHash, $0.outputIndex) },
-                message: message
-            )
-        }
-
-        return identifier
+    private func submitRequest(_ rawTransaction: Data) throws -> URLRequest {
+        var request = try request(endpoint.appending(path: "tx/submit"))
+        request.httpBody = rawTransaction
+        request.httpMethod = "POST"
+        request.setValue("application/cbor", forHTTPHeaderField: "Content-Type")
+        return request
     }
 
     /// What a spent-inputs rejection means. Conway words it that way whenever every input is spent,
     /// whoever spent it: a retry of a transaction that landed, or a build from UTxOs a lagging index
-    /// still listed. It is a success if the transaction is on chain, and a rejection only once a
+    /// still listed. It is a success if the transaction is on chain, and `failure` stands only once a
     /// different transaction is seen consuming an input. Until the index shows either, the first
     /// attempt may still confirm, so the outcome is unknown, never a rejection.
     private func settleSpentInputs(
-        hash: String,
-        inputs: [(txHash: Data, outputIndex: UInt32)],
-        message: String
-    ) async throws -> String {
-        if try await isOnChain(hash) {
-            return hash
+        of rawTransaction: Data,
+        identifier: String,
+        failure: BroadcastError
+    ) async throws(BroadcastError) -> String {
+        let hasConflict: Bool
+
+        do {
+            if try await isOnChain(identifier) {
+                return identifier
+            }
+
+            let decoded = try remappingWalletKitError { try cardanoDecodeTransaction(transaction: rawTransaction) }
+            hasConflict = try await hasConflictingSpend(
+                hash: identifier,
+                inputs: decoded.inputs.map { CardanoSpentInput(outputIndex: $0.outputIndex, producer: $0.txHash) }
+            )
+        } catch {
+            throw .outcomeUnknown(identifier: identifier, reason: error)
         }
 
-        let spent = inputs.map { CardanoSpentInput(outputIndex: $0.outputIndex, producer: $0.txHash) }
-
-        if try await hasConflictingSpend(hash: hash, inputs: spent) {
-            throw WalletKitError.internalError(message: message)
+        guard !hasConflict else {
+            throw failure
         }
 
-        throw WalletKitError.internalError(
+        throw .outcomeUnknown(identifier: identifier, reason: WalletKitError.internalError(
             message: "Cardano submission unresolved: its inputs are spent but the transaction isn't indexed yet."
-        )
+        ))
     }
 
     /// Whether the index shows a transaction other than `hash` consuming one of `inputs`: `hash` can no
@@ -418,10 +407,6 @@ extension CardanoClient {
 // Blockfrost through the same two helpers.
 extension CardanoClient {
     func get<Response: Decodable>(_ path: String, query: [URLQueryItem] = []) async throws -> Response {
-        guard let projectId, !projectId.isEmpty else {
-            throw WalletKitError.internalError(message: "Set a Blockfrost project ID before using Cardano.")
-        }
-
         guard var components = URLComponents(url: endpoint.appending(path: path), resolvingAgainstBaseURL: false) else {
             throw WalletKitError.internalError(message: "Cannot construct Blockfrost URL.")
         }
@@ -432,60 +417,56 @@ extension CardanoClient {
             throw WalletKitError.internalError(message: "Cannot construct Blockfrost URL.")
         }
 
-        let data = try await responseData(url: url, path: path, projectId: projectId)
-        return try JSONDecoder().decode(Response.self, from: data)
+        return try JSONDecoder().decode(Response.self, from: try await responseData(url: url, path: path))
     }
 
-    func responseData(url: URL, path: String, projectId: String) async throws -> Data {
-        try await requestData(.get(url: url, projectId: projectId), path: path)
-    }
-
-    private func requestData(_ target: BlockfrostAPI, path: String) async throws -> Data {
-        let provider: MoyaProvider<BlockfrostAPI> = RateGateRegistry.shared.makeProvider(
-            origin: origin,
-            provider: .blockfrost,
-            configuration: session.configuration
-        )
+    func responseData(url: URL, path: String) async throws -> Data {
+        let request = try request(url)
 
         do {
-            return try await provider.requestData(target)
-        } catch let error as MoyaError {
-            if Self.response(of: error)?.statusCode == 404 {
-                throw HTTPError.notFound
-            }
-
-            throw Self.mapError(error, path: path)
+            return try await send(request, replay: .reads)
+        } catch {
+            throw Self.translated(error, path: path)
         }
     }
 
-    /// `origin`: scheme + host + explicit port only (not a default one) —
-    /// matches ``RateGateRegistry``'s keying.
-    private var origin: String {
-        var components = URLComponents()
-        components.scheme = endpoint.scheme
-        components.host = endpoint.host
-        components.port = endpoint.port
-        return components.string ?? endpoint.absoluteString
+    private func request(_ url: URL) throws -> URLRequest {
+        guard let projectId, !projectId.isEmpty else {
+            throw WalletKitError.internalError(message: "Set a Blockfrost project ID before using Cardano.")
+        }
+
+        var request = URLRequest(url: url)
+        request.setValue(projectId, forHTTPHeaderField: "project_id")
+        return request
     }
 
-    private static func response(of error: MoyaError) -> Moya.Response? {
-        switch error {
-        case let .statusCode(response): response
-        case let .underlying(_, response): response
-        default: nil
-        }
+    /// Leaves RequestPool's errors as they are.
+    private func send(_ request: URLRequest, replay: ReplayPolicy, log: AttemptLog? = nil) async throws -> Data {
+        try await RequestChannel.ambient.send(
+            request,
+            to: KnownEndpoints.blockfrost(endpoint, projectId: projectId),
+            replay: replay,
+            session: session,
+            log: log
+        ).data
     }
 
     /// Includes the response body in the message — not just the status
-    /// code — so `broadcast(transaction:signature:)` can recognize an
-    /// already-submitted-shaped rejection by its text.
-    private static func mapError(_ error: MoyaError, path: String) -> WalletKitError {
-        guard let response = Self.response(of: error) else {
-            return .internalError(message: "Blockfrost returned an invalid response.")
+    /// code — so a spent-inputs rejection can be recognized by its text.
+    private static func translated(_ error: any Swift.Error, path: String) -> any Swift.Error {
+        guard case let TransportError.status(reply) = error else {
+            return BlockchainClientError.translated(error)
         }
 
-        let body = String(data: response.data, encoding: .utf8) ?? ""
-        return .internalError(message: "Blockfrost rejected \(path): \(body)")
+        return reply.status == 404
+            ? HTTPError.notFound
+            : WalletKitError.internalError(message: "Blockfrost rejected \(path): \(reply.text)")
+    }
+}
+
+private extension HTTPReply {
+    var text: String {
+        String(decoding: data, as: UTF8.self)
     }
 }
 
@@ -498,49 +479,3 @@ enum HTTPError: Swift.Error, LocalizedError {
         }
     }
 }
-
-private enum BlockfrostAPI: TargetType {
-    case get(url: URL, projectId: String)
-    case submit(endpoint: URL, projectId: String, cbor: Data)
-
-    var baseURL: URL {
-        switch self {
-        case let .get(url, _): url
-        case let .submit(endpoint, _, _): endpoint
-        }
-    }
-
-    var path: String {
-        switch self {
-        case .get: ""
-        case .submit: "tx/submit"
-        }
-    }
-
-    var method: Moya.Method {
-        switch self {
-        case .get: .get
-        case .submit: .post
-        }
-    }
-
-    var headers: [String: String]? {
-        switch self {
-        case let .get(_, projectId):
-            ["project_id": projectId]
-        case let .submit(_, projectId, _):
-            ["Content-Type": "application/cbor", "project_id": projectId]
-        }
-    }
-
-    var task: Moya.Task {
-        switch self {
-        case .get: .requestPlain
-        case let .submit(_, _, cbor): .requestData(cbor)
-        }
-    }
-
-    var validationType: ValidationType { .successCodes }
-
-    var sampleData: Data { Data() }
-} // swiftlint:disable:this file_length

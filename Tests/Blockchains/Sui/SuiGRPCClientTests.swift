@@ -73,9 +73,9 @@ struct SuiGRPCClientTests {
                 // no funds are at risk since it's rejected before execution.
                 _ = try await client.broadcast(transactionData: Data([0xFF, 0xFF]), signature: Data([0xFF, 0xFF]))
                 Issue.record("expected the node to reject a malformed transaction")
-            } catch let error as BlockchainClientError {
-                guard case .rpcError = error else {
-                    Issue.record("expected .rpcError, got \(error)")
+            } catch let error as BroadcastError {
+                guard case .rejected(BlockchainClientError.rpcError) = error else {
+                    Issue.record("expected a rejection, got \(error)")
                     return
                 }
             }

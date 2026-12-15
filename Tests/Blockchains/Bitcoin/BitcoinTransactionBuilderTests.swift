@@ -11,6 +11,7 @@
 
 import BigInt
 import Foundation
+import RequestPool
 import Testing
 @testable import WalletKit
 import WalletKitRust
@@ -62,9 +63,9 @@ private actor MockBitcoinBackend: BitcoinBackend {
         feeRateSatPerVByte
     }
 
-    func broadcast(rawTransaction: Data) async throws -> String {
+    func submit(rawTransaction: Data, log: AttemptLog) async throws -> Submission.Verdict {
         broadcastedTransactions.append(rawTransaction)
-        return String(repeating: "b", count: 64)
+        return .accepted
     }
 
     func currentHeight() async throws -> UInt64 {

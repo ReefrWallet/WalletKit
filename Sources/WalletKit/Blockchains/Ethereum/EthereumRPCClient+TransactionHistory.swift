@@ -122,7 +122,7 @@ extension EthereumRPCClient {
             upperBound: upperBound
         )
 
-        let fetchedBlocks: [EVMHistoryBlock?] = try await rpc.callBatch(
+        let fetched: [Result<EVMHistoryBlock, any Swift.Error>] = try await rpc.callBatch(
             method: "eth_getBlockByNumber",
             params: blocks.map {
                 EVMBlockRequest(
@@ -132,10 +132,14 @@ extension EthereumRPCClient {
             }
         )
 
+        // A block that wasn't answered for quota must fail the page: the cursor would skip it for good.
+        let fetchedBlocks = try fetched.map { try $0.answer() }
         let effectsByBlock: [UInt64: [(transactionHash: String, effect: BlockchainTransactionEffect)]]
 
         do {
             effectsByBlock = try await tokenEffects(owner: owner.string, blocks: blocks, contracts: nil)
+        } catch where error.rulesOutFallback {
+            throw error
         } catch {
             // Public RPC nodes (e.g. PublicNode) reject log queries without an
             // `address` — retry scoped to the account's known token contracts.
@@ -239,7 +243,7 @@ extension EthereumRPCClient {
         // the newest head is kept. A scan covers the whole range up to its head.
         return AsyncThrowingStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
             let task = Task {
-                let socket = rpc.session.webSocketTask(with: websocketURL)
+                let socket = (rpc.session ?? .shared).webSocketTask(with: websocketURL)
                 socket.resume()
 
                 defer { socket.cancel(with: .goingAway, reason: nil) }
@@ -307,7 +311,7 @@ private extension EthereumRPCClient {
             return transactions
         }
 
-        let receipts: [EVMTransactionReceipt?]
+        let receipts: [Result<EVMTransactionReceipt, any Swift.Error>]
 
         do {
             receipts = try await rpc.callBatch(
@@ -319,11 +323,11 @@ private extension EthereumRPCClient {
         }
 
         return zip(transactions, receipts).map { transaction, receipt in
-            guard let status = receipt?.status else {
+            guard let receipt = receipt.value, let status = receipt.status else {
                 return transaction
             }
 
-            return transaction.with(fee: receipt?.fee, status: status == "0x1" ? .confirmed : .failed)
+            return transaction.with(fee: receipt.fee, status: status == "0x1" ? .confirmed : .failed)
         }
     }
 

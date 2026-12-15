@@ -4,6 +4,7 @@
 //
 
 import Foundation
+import RequestPool
 import WalletKitRust
 
 extension Data {
@@ -125,12 +126,12 @@ protocol BitcoinBackend: Sendable {
     /// within `blocks` blocks.
     func estimateFeeRate(blocks: Int) async throws -> Double
 
-    /// Broadcasts `rawTransaction` (a finalized, consensus-serialized
-    /// transaction) and returns its txid.
-    func broadcast(rawTransaction: Data) async throws -> String
-
     /// The current chain tip height.
     func currentHeight() async throws -> UInt64
+
+    /// Broadcasts `rawTransaction` (a finalized, consensus-serialized
+    /// transaction), for ``Submission``.
+    func submit(rawTransaction: Data, log: AttemptLog) async throws -> Submission.Verdict
 
     /// Streams newly observed chain heads. Resolves immediately with
     /// ``WalletKitError/unsupportedFeature`` for a backend with no push

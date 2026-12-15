@@ -1,13 +1,11 @@
-import Alamofire
 import BigInt
+import CryptoKit
 import Foundation
-import Moya
+import RequestPool
 
 /// Minimal HTTP client for Tron FullNode-compatible endpoints.
 ///
-/// Rate-limit handling (proactive pacing of the public TronGrid origins, plus
-/// retrying 429/503 with backoff everywhere — see ``RateGateRegistry``) comes
-/// from the shared registry, looked up by this client's own endpoint.
+/// Pacing and retries come from the shared request pool.
 public struct TronClient: BlockchainClientProtocol, Sendable { // swiftlint:disable:this type_body_length
     public typealias Address = TronAddress
 
@@ -15,7 +13,7 @@ public struct TronClient: BlockchainClientProtocol, Sendable { // swiftlint:disa
 
     private let apiKey: String?
     private let endpoint: URL
-    private let session: URLSession
+    private let session: URLSession?
     let tronScanAPIKey: String?
     let tronScanEndpoint: URL?
 
@@ -25,13 +23,13 @@ public struct TronClient: BlockchainClientProtocol, Sendable { // swiftlint:disa
     ///   - tronScanEndpoint: TronScan API used for internal TRX transfers
     ///     (e.g. swap/relayer payouts), which TronGrid's account history omits.
     ///   - tronScanAPIKey: Optional TronScan API key.
-    ///   - session: URL session used for requests.
+    ///   - session: URL session used for requests. Defaults to the shared request pool's.
     public init(
         endpoint: URL,
         apiKey: String? = nil,
         tronScanEndpoint: URL? = nil,
         tronScanAPIKey: String? = nil,
-        session: URLSession = .shared
+        session: URLSession? = nil
     ) {
         self.endpoint = endpoint
         self.apiKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -198,41 +196,65 @@ public struct TronClient: BlockchainClientProtocol, Sendable { // swiftlint:disa
         )
     }
 
-    public func broadcast(transaction: Data, signature: Data) async throws -> String {
+    public func broadcast(transaction: Data, signature: Data) async throws(BroadcastError) -> String {
+        let (identifier, request) = try preparingBroadcast {
+            (
+                try self.identifier(transaction: transaction, signature: signature),
+                try broadcastRequest(transaction, signature: signature)
+            )
+        }
+
+        let submission = Submission(identifier: identifier) { Self.translated($0, context: "Tron broadcast") }
+
+        return try await submission.run { log in
+            let reply = try await send(request, apiKey: apiKey, replay: .submission, log: log)
+            let response = Self.jsonObject(reply)
+
+            // "DUP_TRANSACTION_ERROR" is java-tron's reject reason for a
+            // transaction it's already seen: an earlier attempt landed.
+            if response["result"] as? Bool == true || Self.looksLikeDuplicate(response) {
+                return .accepted
+            }
+
+            let error = WalletKitError.internalError(
+                message: "Tron node rejected transaction broadcast: \(Self.rejectionReason(response))"
+            )
+
+            // `OTHER_ERROR` covers failures after the node passed it on.
+            guard
+                response["result"] != nil || response["code"] != nil,
+                response["code"] as? String != "OTHER_ERROR"
+            else {
+                throw error
+            }
+
+            return .rejected(error)
+        }
+    }
+
+    /// The SHA-256 of the raw transaction, which the node reports as `txID`.
+    public func identifier(transaction: Data, signature: Data) throws -> String {
+        let payload = try JSONSerialization.jsonObject(with: transaction) as? [String: Any]
+
+        guard let hex = payload?["raw_data_hex"] as? String else {
+            throw WalletKitError.signingFailed(reason: "The Tron transaction has no raw data.")
+        }
+
+        return Data(SHA256.hash(data: try Data(hexString: hex))).bareHex
+    }
+
+    private func broadcastRequest(_ transaction: Data, signature: Data) throws -> URLRequest {
         guard signature.count == 65 else {
             throw WalletKitError.signingFailed(reason: "A Tron signature must be 65 bytes.")
         }
 
         var payload = try JSONSerialization.jsonObject(with: transaction) as? [String: Any] ?? [:]
-        payload["signature"] = [signature.map { String(format: "%02x", $0) }.joined()]
+        payload["signature"] = [signature.bareHex]
 
-        // Already known before broadcasting — the unsigned payload's own
-        // txID (`raw_data_hex`'s hash), not just a fallback for when the
-        // response omits it.
-        let knownTxId = payload["txID"] as? String
-
-        let response = try await post("wallet/broadcasttransaction", body: payload)
-
-        if (response["result"] as? Bool) == true {
-            guard let identifier = (response["txid"] as? String) ?? knownTxId else {
-                throw WalletKitError.internalError(message: "Tron node rejected transaction broadcast.")
-            }
-
-            return identifier
-        }
-
-        // A 429/503 retry can land on this after the first attempt
-        // actually landed — "DUP_TRANSACTION_ERROR" is java-tron's reject
-        // reason for a transaction it's already seen. The txID is already
-        // known from the unsigned payload (this is the same identifier
-        // java-tron itself derived when it first built the transaction,
-        // not a value we're trusting from this second, failing response),
-        // so recover it instead of surfacing a false failure.
-        if Self.looksLikeDuplicate(response), let knownTxId {
-            return knownTxId
-        }
-
-        throw WalletKitError.internalError(message: "Tron node rejected transaction broadcast: \(Self.rejectionReason(response))")
+        return Self.request(
+            endpoint.appending(path: "wallet/broadcasttransaction"),
+            body: try JSONSerialization.data(withJSONObject: payload)
+        )
     }
 
     /// java-tron's `code` plus its hex-encoded ASCII `message`.
@@ -442,7 +464,7 @@ public struct TronClient: BlockchainClientProtocol, Sendable { // swiftlint:disa
         } catch {
             // Internal transfers are supplementary: an unreachable TronScan must not
             // fail the whole page, or forward sync and its repairs never run.
-            try Swift.Task.checkCancellation()
+            try Task.checkCancellation()
             return HistoryPage(data: [], next: .done)
         }
 
@@ -483,34 +505,28 @@ public struct TronClient: BlockchainClientProtocol, Sendable { // swiftlint:disa
     ///   - query: Query items for a GET request.
     ///   - body: The JSON body for a POST request; `nil` sends a GET.
     public func relay(path: String, query: [URLQueryItem] = [], body: Data?) async throws -> Data {
-        let target: TronGridAPI
-        if let body {
-            target = .post(endpoint: endpoint, path: path, apiKey: apiKey, body: body)
-        } else {
-            var components = URLComponents(
-                url: endpoint.appendingPathComponent(path),
-                resolvingAgainstBaseURL: false
-            )
+        let request: URLRequest
 
+        if let body {
+            request = Self.request(endpoint.appending(path: path), body: body)
+        } else {
+            var components = URLComponents(url: endpoint.appending(path: path), resolvingAgainstBaseURL: false)
             components?.queryItems = query.isEmpty ? nil : query
 
             guard let url = components?.url else {
                 throw WalletKitError.internalError(message: "Invalid Tron relay path.")
             }
 
-            target = .get(url: url, apiKey: apiKey)
+            request = Self.request(url)
         }
 
-        let provider: MoyaProvider<TronGridAPI> = RateGateRegistry.shared.makeProvider(
-            origin: origin,
-            provider: .tronGrid,
-            configuration: session.configuration
-        )
+        // A broadcast must not be repeated here: the caller can't tell a duplicate from a rejection.
+        let isBroadcast = path.trimmingPrefix("/").hasPrefix("wallet/broadcast")
 
         do {
-            return try await provider.requestData(target)
-        } catch let error as MoyaError {
-            throw Self.requestFailed("Tron request \(path)", error)
+            return try await send(request, apiKey: apiKey, replay: isBroadcast ? .never : .reads)
+        } catch {
+            throw Self.translated(error, context: "Tron request \(path)")
         }
     }
 
@@ -519,7 +535,8 @@ public struct TronClient: BlockchainClientProtocol, Sendable { // swiftlint:disa
     func post(_ path: String, body: [String: Any]) async throws -> [String: Any] {
         let bodyData = try JSONSerialization.data(withJSONObject: body)
         return try await requestJSONObject(
-            .post(endpoint: endpoint, path: path, apiKey: apiKey, body: bodyData),
+            Self.request(endpoint.appending(path: path), body: bodyData),
+            apiKey: apiKey,
             context: "Tron request \(path)"
         )
     }
@@ -531,69 +548,78 @@ public struct TronClient: BlockchainClientProtocol, Sendable { // swiftlint:disa
 
     func get(_ url: URL, apiKey: String?) async throws -> [String: Any] {
         try await requestJSONObject(
-            .get(url: url, apiKey: apiKey),
+            Self.request(url),
+            apiKey: apiKey,
             context: "\(url.host ?? "Tron indexer") account-history request"
         )
     }
 
-    private func requestJSONObject(_ target: TronGridAPI, context: String) async throws -> [String: Any] {
-        // TronScan requests get their own rate gate.
-        let origin = Self.origin(of: target.baseURL)
-        let provider: MoyaProvider<TronGridAPI> = RateGateRegistry.shared.makeProvider(
-            origin: origin,
-            provider: .tronGrid,
-            configuration: session.configuration
-        )
+    /// A GET without `body`, otherwise a POST.
+    private static func request(_ url: URL, body: Data? = nil) -> URLRequest {
+        var request = URLRequest(url: url)
 
-        do {
-            return try await provider.requestJSONObject(target)
-        } catch MoyaError.jsonMapping {
-            // Matches the original `try? ... ?? [:]` tolerance: a 2xx
-            // response whose body isn't a JSON object yields an empty
-            // dictionary rather than a thrown error.
-            return [:]
-        } catch let error as MoyaError {
-            throw Self.requestFailed(context, error)
+        if let body {
+            request.httpBody = body
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
+
+        return request
+    }
+
+    private func requestJSONObject(
+        _ request: URLRequest,
+        apiKey: String?,
+        context: String
+    ) async throws -> [String: Any] {
+        do {
+            return Self.jsonObject(try await send(request, apiKey: apiKey, replay: .reads))
+        } catch {
+            throw Self.translated(error, context: context)
+        }
+    }
+
+    private static func jsonObject(_ data: Data) -> [String: Any] {
+        (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+    }
+
+    /// Leaves RequestPool's errors as they are. TronScan requests count against their own origin.
+    private func send(
+        _ request: URLRequest,
+        apiKey: String?,
+        replay: ReplayPolicy,
+        log: AttemptLog? = nil
+    ) async throws -> Data {
+        var request = request
+        let apiKey = apiKey?.isEmpty == false ? apiKey : nil
+        request.setValue(apiKey, forHTTPHeaderField: "TRON-PRO-API-KEY")
+
+        return try await RequestChannel.ambient.send(
+            request,
+            to: KnownEndpoints.rest(request.url ?? endpoint, key: apiKey),
+            replay: replay,
+            session: session,
+            log: log
+        ).data
     }
 
     /// Wraps a failed request with what actually went wrong — the HTTP
     /// status plus the start of the body (where TronGrid puts its reason),
-    /// or the transport error (timeout, offline, cancellation, ...) — so
-    /// those don't all collapse into one generic "rejected" message.
-    private static func requestFailed(_ context: String, _ error: MoyaError) -> WalletKitError {
-        let detail: String = switch error {
-        case let .statusCode(response),
-             let .underlying(_, response?):
-            describe(response)
-        case let .underlying(underlying, nil):
-            underlying.localizedDescription
-        default:
-            error.localizedDescription
+    /// or the transport error (timeout, offline, ...) — so those don't all
+    /// collapse into one generic "rejected" message.
+    private static func translated(_ error: any Error, context: String) -> any Error {
+        let detail: String
+
+        switch error {
+        case let TransportError.connection(error, _): detail = error.localizedDescription
+        case let TransportError.invalidReply(reason): detail = reason
+        case let TransportError.status(reply):
+            let body = reply.excerpt.trimmingCharacters(in: .whitespacesAndNewlines)
+            detail = body.isEmpty ? "HTTP \(reply.status)" : "HTTP \(reply.status): \(body)"
+        default: return BlockchainClientError.translated(error)
         }
 
-        return .internalError(message: "\(context) failed: \(detail)")
-    }
-
-    private static func describe(_ response: Response) -> String {
-        let body = (String(bytes: response.data.prefix(200), encoding: .utf8) ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-
-        return body.isEmpty ? "HTTP \(response.statusCode)" : "HTTP \(response.statusCode): \(body)"
-    }
-
-    /// `origin`: scheme + host + explicit port only (not a default one) —
-    /// matches ``RateGateRegistry``'s keying.
-    private var origin: String {
-        Self.origin(of: endpoint)
-    }
-
-    private static func origin(of url: URL) -> String {
-        var components = URLComponents()
-        components.scheme = url.scheme
-        components.host = url.host
-        components.port = url.port
-        return components.string ?? url.absoluteString
+        return WalletKitError.internalError(message: "\(context) failed: \(detail)")
     }
 
     private func constantCall(
@@ -914,62 +940,4 @@ private extension BlockchainTransaction {
             method: method
         )
     }
-}
-
-private enum TronGridAPI: TargetType {
-    case get(url: URL, apiKey: String?)
-    case post(endpoint: URL, path: String, apiKey: String?, body: Data)
-
-    var baseURL: URL {
-        switch self {
-        case let .get(url, _): url
-        case let .post(endpoint, _, _, _): endpoint
-        }
-    }
-
-    var path: String {
-        switch self {
-        case .get: ""
-        case let .post(_, path, _, _): path
-        }
-    }
-
-    var method: Moya.Method {
-        switch self {
-        case .get: .get
-        case .post: .post
-        }
-    }
-
-    var headers: [String: String]? {
-        let apiKey: String?
-
-        switch self {
-        case let .get(_, key), let .post(_, _, key, _):
-            apiKey = key
-        }
-
-        guard let apiKey, !apiKey.isEmpty else {
-            return method == .post ? ["Content-Type": "application/json"] : nil
-        }
-
-        var headers = ["TRON-PRO-API-KEY": apiKey]
-
-        if method == .post {
-            headers["Content-Type"] = "application/json"
-        }
-
-        return headers
-    }
-
-    var task: Moya.Task {
-        switch self {
-        case .get: .requestPlain
-        case let .post(_, _, _, body): .requestData(body)
-        }
-    }
-
-    var validationType: ValidationType { .successCodes }
-
-    var sampleData: Data { Data() }
 } // swiftlint:disable:this file_length

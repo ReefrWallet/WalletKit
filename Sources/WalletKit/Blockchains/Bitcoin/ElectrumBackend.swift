@@ -4,6 +4,7 @@
 //
 
 import Foundation
+import RequestPool
 import WalletKitRust
 
 /// Internal Bitcoin backend backed by an Electrum client.
@@ -95,8 +96,8 @@ struct ElectrumBackend: BitcoinBackend {
         try await client.estimateFee(blocks: blocks)
     }
 
-    func broadcast(rawTransaction: Data) async throws -> String {
-        try await client.broadcast(rawTransactionHex: rawTransaction.bitcoinHexEncoded)
+    func submit(rawTransaction: Data, log: AttemptLog) async throws -> Submission.Verdict {
+        try await client.submit(rawTransactionHex: rawTransaction.bitcoinHexEncoded, log: log)
     }
 
     /// `blockchain.headers.subscribe` — idempotent to call repeatedly (it

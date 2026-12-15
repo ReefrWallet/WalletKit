@@ -1,5 +1,6 @@
 import BigInt
 import Foundation
+import RequestPool
 import Testing
 @testable import WalletKit
 
@@ -12,7 +13,7 @@ final class FakeTonTransport: TonTransport, @unchecked Sendable {
     private var recorded: [(url: URL, body: Data?)] = []
     private var submitted = 0
 
-    /// How many requests went through ``submit(_:body:)``, the path that is never retried.
+    /// How many requests went through ``submit(_:body:log:)``, the path that is never retried.
     var submissions: Int {
         lock.withLock { submitted }
     }
@@ -43,9 +44,17 @@ final class FakeTonTransport: TonTransport, @unchecked Sendable {
         try respond(url, body: body)
     }
 
-    func submit(_ url: URL, body: Data) async throws -> Data {
-        lock.withLock { submitted += 1 }
-        return try respond(url, body: body)
+    func submit(_ url: URL, body: Data, log: AttemptLog) async throws -> Data {
+        // Through a pool, because only one can write the log.
+        try await RequestPool(storage: .none).channel("test").perform(
+            on: RequestEndpoint(url: url),
+            log: log,
+            classify: { _ in .lost },
+            operation: { [self] in
+                lock.withLock { submitted += 1 }
+                return try respond(url, body: body)
+            }
+        )
     }
 
     private func respond(_ url: URL, body: Data?) throws -> Data {

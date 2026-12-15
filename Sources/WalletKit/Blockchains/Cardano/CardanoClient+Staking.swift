@@ -261,11 +261,7 @@ extension CardanoClient {
     }
 
     private func rawData(_ path: String) async throws -> Data {
-        guard let projectId, !projectId.isEmpty else {
-            throw WalletKitError.internalError(message: "Set a Blockfrost project ID before using Cardano.")
-        }
-
-        return try await responseData(url: endpoint.appending(path: path), path: path, projectId: projectId)
+        try await responseData(url: endpoint.appending(path: path), path: path)
     }
 }
 

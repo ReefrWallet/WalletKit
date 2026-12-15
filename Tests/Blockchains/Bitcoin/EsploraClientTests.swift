@@ -1,6 +1,6 @@
 // Tests for Sources/WalletKit/Blockchains/Bitcoin/EsploraClient.swift. Uses
 // `StubURLProtocol` exactly like `JSONRPCClientTests`/`EthereumRPCClientTests`
-// — exercises the real `URLSession`/Moya pipeline without a real network call.
+// — exercises the real `URLSession` pipeline without a real network call.
 
 import Foundation
 import Testing
@@ -70,45 +70,44 @@ struct EsploraClientTests {
         #expect(data == Data([0xDE, 0xAD, 0xBE, 0xEF]))
     }
 
-    @Test func broadcastPostsTheRawHexAndReturnsTheTrimmedTxid() async throws {
-        let stub = StubURLProtocol.makeSession(response: .success(body: Data("  abc123txid  ".utf8)))
-        let result = try await makeClient(stub).broadcast(rawTransactionHex: minimalRawTransactionHex)
+    private func broadcast(_ stub: StubURLProtocol.Session) async throws(BroadcastError) -> String {
+        let client = BitcoinClient(esploraEndpoint: URL(string: "https://example.com")!, session: stub.urlSession)
+        let raw = try preparingBroadcast { try Data(hexString: minimalRawTransactionHex) }
+        return try await client.broadcast(transaction: Data(), signature: raw)
+    }
 
-        #expect(result == "abc123txid")
+    private func txid() throws -> String {
+        try bitcoinDecodeTransaction(raw: Data(hexString: minimalRawTransactionHex)).txid
+    }
+
+    @Test func broadcastPostsTheRawHexAndReturnsItsOwnTxid() async throws {
+        let stub = StubURLProtocol.makeSession(response: .success(body: Data("abc123txid".utf8)))
+
+        #expect(try await broadcast(stub) == txid())
         #expect(stub.capturedBody == Data(minimalRawTransactionHex.utf8))
         #expect(stub.capturedRequest?.httpMethod == "POST")
+        #expect(stub.capturedRequest?.url?.path == "/tx")
     }
 
-    @Test func broadcastThrowsInvalidResponseOnAGenuineRejection() async throws {
-        let stub = StubURLProtocol.makeSession(
-            response: .success(statusCode: 400, body: Data("bad-txns-inputs-missingorspent".utf8))
-        )
+    @Test func broadcastReportsAGenuineRejection() async throws {
+        let reason = "bad-txns-inputs-missingorspent"
+        let stub = StubURLProtocol.makeSession(response: .success(statusCode: 400, body: Data(reason.utf8)))
+        let error = await #expect(throws: BroadcastError.self) { try await broadcast(stub) }
 
-        do {
-            _ = try await makeClient(stub).broadcast(rawTransactionHex: minimalRawTransactionHex)
-            Issue.record("expected broadcast(rawTransactionHex:) to throw")
-        } catch let error as BlockchainClientError {
-            guard case .invalidResponse = error else {
-                Issue.record("expected .invalidResponse, got \(error)")
-                return
-            }
+        guard case let .rejected(reported)? = error else {
+            Issue.record("expected .rejected, got \(String(describing: error))")
+            return
         }
+
+        #expect(reported as? BlockchainClientError == .invalidResponse(reason: "HTTP 400: \(reason)"))
     }
 
-    /// Covers the ambiguous-retry case: a 429/503 retry can land on an
-    /// already-known-shaped rejection even though the first attempt
-    /// landed. The canonical txid is deterministic from the raw bytes
-    /// (decoded the same way `ElectrumClient` does, not a hash of the
-    /// complete signed bytes — that would be the SegWit wtxid), so it's
-    /// recovered locally instead of surfacing a false failure.
-    @Test func broadcastRecoversTheTxidLocallyWhenAlreadyKnown() async throws {
+    /// A retry after HTTP 429 or 503 can be told that the first attempt landed.
+    @Test func broadcastOfAKnownTransactionSucceeds() async throws {
         let stub = StubURLProtocol.makeSession(
             response: .success(statusCode: 400, body: Data("txn-already-known".utf8))
         )
 
-        let result = try await makeClient(stub).broadcast(rawTransactionHex: minimalRawTransactionHex)
-
-        let expectedTxid = try bitcoinDecodeTransaction(raw: Data(hexString: minimalRawTransactionHex)).txid
-        #expect(result == expectedTxid)
+        #expect(try await broadcast(stub) == txid())
     }
 }

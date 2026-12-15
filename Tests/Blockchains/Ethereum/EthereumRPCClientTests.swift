@@ -225,7 +225,7 @@ struct EthereumRPCClientTests {
 
         let signedTransaction = Data([0x01, 0x02, 0x03])
         let result = try await makeClient(stub).broadcast(signedTransaction)
-        #expect(result == txHash)
+        #expect(result == EthereumABI.keccak256(signedTransaction).hexEncoded)
 
         let envelope = try capturedEnvelope(stub)
         #expect(envelope["method"] as? String == "eth_sendRawTransaction")
@@ -236,12 +236,14 @@ struct EthereumRPCClientTests {
         let body = #"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"nonce too low"}}"#
         let client = makeClient(StubURLProtocol.makeSession(response: .success(body: Data(body.utf8))))
 
-        do {
-            _ = try await client.broadcast(Data([0x01]))
-            Issue.record("expected broadcast(_:) to throw")
-        } catch let error as BlockchainClientError {
-            #expect(error == .rpcError(code: -32000, message: "nonce too low"))
+        let error = await #expect(throws: BroadcastError.self) { try await client.broadcast(Data([0x01])) }
+
+        guard case let .rejected(reason)? = error else {
+            Issue.record("expected .rejected, got \(String(describing: error))")
+            return
         }
+
+        #expect(reason as? BlockchainClientError == .rpcError(code: -32000, message: "nonce too low"))
     }
 
     @Test func broadcastRecoversTheHashLocallyWhenTheNodeReportsAlreadyKnown() async throws {

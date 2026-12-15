@@ -76,7 +76,30 @@ extension BitcoinClient: BlockchainClientProtocol {
     /// transaction (from `BitcoinSignerFfi.finalizePsbt`); `transaction`
     /// (the unsigned PSBT) is unused — matching Ethereum's convention of
     /// putting the complete signed payload in `signature`.
-    public func broadcast(transaction: Data, signature: Data) async throws -> String {
-        try await backend.broadcast(rawTransaction: signature)
+    public func broadcast(transaction: Data, signature: Data) async throws(BroadcastError) -> String {
+        let identifier = try preparingBroadcast { try identifier(transaction: transaction, signature: signature) }
+
+        return try await Submission(identifier: identifier).run { log in
+            try await backend.submit(rawTransaction: signature, log: log)
+        }
+    }
+
+    /// Decoded from the raw bytes: their plain hash would be the SegWit wtxid.
+    public nonisolated func identifier(transaction: Data, signature: Data) throws -> String {
+        try bitcoinDecodeTransaction(raw: signature).txid
+    }
+
+    /// Whether a server refused a transaction because it already has it.
+    static func isDuplicate(_ reason: String) -> Bool {
+        // Bitcoin Core's mempool reject reason is hyphenated
+        // ("txn-already-known"); its already-confirmed rejection reads as
+        // a normal sentence ("Transaction already in block chain").
+        // Servers generally proxy one of these verbatim.
+        [
+            "already have transaction", "already in block chain", "already in utxo set", "already known",
+            "already-in-mempool", "already-known"
+        ].contains {
+            reason.localizedCaseInsensitiveContains($0)
+        }
     }
 }

@@ -188,16 +188,41 @@ struct TonPendingSendTests {
         #expect(try await client.reconcile(pending(), now: now) == .confirmed)
     }
 
-    @Test func anUnreadableAnswerToASubmissionIsAmbiguous() async throws {
+    @Test(arguments: [
+        "<html>gateway</html>", #"{"ok":false}"#, #"{"ok":false,"code":500,"error":"x"}"#
+    ])
+    func anInconclusiveAnswerToASubmissionLeavesItsOutcomeUnknown(reply: String) async throws {
         let transport = transport(seqno: 5, indexed: false)
-        transport.route("sendBoc", "<html>gateway</html>")
+        transport.route("sendBoc", reply)
         let client = TonClient(network: .testnet, transport: transport)
+        let record = pending()
 
-        do {
-            try await client.postBoc(Data([1]))
-            Issue.record("Expected an error.")
-        } catch {
-            #expect(TonClient.isAmbiguous(error))
+        let error = await #expect(throws: BroadcastError.self) { try await client.submit(record) }
+
+        guard case let .outcomeUnknown(identifier, _)? = error else {
+            Issue.record("expected .outcomeUnknown, got \(String(describing: error))")
+            return
+        }
+
+        #expect(identifier == record.normalizedHash)
+    }
+
+    @Test func aSubmissionRefusedByTheNodeIsRejected() async throws {
+        let transport = transport(seqno: 5, indexed: false)
+        transport.route("sendBoc", #"{"ok":false,"code":400,"error":"bad seqno"}"#)
+        let client = TonClient(network: .testnet, transport: transport)
+        let record = pending()
+
+        let error = await #expect(throws: BroadcastError.self) { try await client.submit(record) }
+
+        guard case .rejected? = error else {
+            Issue.record("expected .rejected, got \(String(describing: error))")
+            return
+        }
+
+        // A resend in `reconcile` can't say that about the first send.
+        await #expect(throws: BlockchainClientError.rpcError(code: 400, message: "bad seqno")) {
+            try await client.reconcile(record, now: now)
         }
     }
 
@@ -208,7 +233,7 @@ struct TonPendingSendTests {
         let record = pending()
 
         // The answer is unreadable, so the caller keeps the persisted record instead of treating it as rejected.
-        await #expect(throws: BlockchainClientError.self) { try await before.submit(record) }
+        await #expect(throws: BroadcastError.self) { try await before.submit(record) }
 
         // After a restart only the persisted JSON is left; the wallet has consumed the seqno with our message.
         let restored = try JSONDecoder().decode(TonPendingSend.self, from: JSONEncoder().encode(record))
@@ -221,17 +246,8 @@ struct TonPendingSendTests {
     @Test func aSubmissionIsNeverRetriedByTheTransport() async throws {
         let transport = transport(seqno: 5, indexed: false)
         let client = TonClient(network: .testnet, transport: transport)
-        try await client.postBoc(Data([1]))
+        try await client.submit(pending())
         #expect(transport.submissions == 1)
-    }
-
-    @Test func ambiguousFailuresAreClassifiedApartFromRejections() {
-        #expect(TonClient.isAmbiguous(BlockchainClientError.transportError(reason: "x")))
-        #expect(TonClient.isAmbiguous(BlockchainClientError.rpcError(code: 500, message: "x")))
-        #expect(TonClient.isAmbiguous(BlockchainClientError.quotaExceeded(code: 429, message: "x", retryAfter: nil)))
-        #expect(TonClient.isAmbiguous(BlockchainClientError.serverError(status: 503)))
-        #expect(!TonClient.isAmbiguous(BlockchainClientError.rpcError(code: 400, message: "bad seqno")))
-        #expect(!TonClient.isAmbiguous(WalletKitError.invalidAddress(reason: "x")))
     }
 
     @Test func aPendingSendRoundTripsThroughJSON() throws {

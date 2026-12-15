@@ -3,27 +3,19 @@
 //  WalletKit
 //
 
-import Alamofire
 import Foundation
-import Moya
-import WalletKitRust
+import RequestPool
 
 /// A client for an Esplora-compatible REST API (blockstream.info,
 /// mempool.space, self-hosted `electrs --http-addr`, ...).
 ///
-/// Rate-limit handling (retrying 429/503 with backoff, proactive pacing
-/// where a confirmed rate is configured) comes from ``RateGateRegistry``,
-/// shared process-wide and looked up by this client's own endpoint — the
-/// public default (blockstream.info) and a self-hosted instance are
-/// different origins and don't throttle each other.
+/// Pacing and retries come from the shared request pool. The public default
+/// (blockstream.info) and a self-hosted instance are different origins and
+/// don't throttle each other.
 struct EsploraClient: Sendable {
     let endpoint: URL
-    let session: URLSession
-
-    init(endpoint: URL, session: URLSession = .shared) {
-        self.endpoint = endpoint
-        self.session = session
-    }
+    /// `nil` for the request pool's own.
+    var session: URLSession?
 
     struct AddressStats: Decodable {
         struct Stats: Decodable {
@@ -113,7 +105,7 @@ struct EsploraClient: Sendable {
     /// `GET /tx/:txid/hex` — the raw consensus-serialized transaction,
     /// hex-encoded plain text (not JSON).
     func rawTransaction(_ txid: String) async throws -> Data {
-        let data = try await requestData(.get(endpoint: endpoint, path: "tx/\(txid)/hex"))
+        let data = try await requestData("tx/\(txid)/hex")
         guard let hex = String(data: data, encoding: .utf8) else {
             throw BlockchainClientError.decodingFailed(reason: "raw transaction response is not UTF-8 text")
         }
@@ -130,7 +122,7 @@ struct EsploraClient: Sendable {
     /// `GET /blocks/tip/height` — the current chain tip height, plain
     /// text (not JSON).
     func tipHeight() async throws -> UInt64 {
-        let data = try await requestData(.get(endpoint: endpoint, path: "blocks/tip/height"))
+        let data = try await requestData("blocks/tip/height")
         guard let text = String(data: data, encoding: .utf8),
               let height = UInt64(text.trimmingCharacters(in: .whitespacesAndNewlines)) else {
             throw BlockchainClientError.decodingFailed(reason: "malformed /blocks/tip/height response")
@@ -139,32 +131,31 @@ struct EsploraClient: Sendable {
         return height
     }
 
-    /// `POST /tx` — broadcasts `rawTransactionHex` (lowercase hex) and
-    /// returns the resulting txid.
-    func broadcast(rawTransactionHex: String) async throws -> String {
-        do {
-            let data = try await requestData(.postPlainText(endpoint: endpoint, path: "tx", body: rawTransactionHex))
-            guard let txid = String(data: data, encoding: .utf8) else {
-                throw BlockchainClientError.decodingFailed(reason: "broadcast response is not UTF-8 text")
-            }
+    /// `POST /tx` — broadcasts `rawTransactionHex` (lowercase hex).
+    func submit(rawTransactionHex: String, log: AttemptLog) async throws -> Submission.Verdict {
+        var request = URLRequest(url: endpoint.appending(path: "tx"))
+        request.httpBody = Data(rawTransactionHex.utf8)
+        request.httpMethod = "POST"
 
-            return txid.trimmingCharacters(in: .whitespacesAndNewlines)
-        } catch let BlockchainClientError.invalidResponse(reason) where Self.looksLikeAlreadyKnown(reason) {
-            // A 429/503 retry can land on this after the first attempt
-            // actually landed. Unlike the node's txid, the canonical txid
-            // is deterministic from the raw bytes — decode locally (via
-            // the same FFI call `ElectrumClient` uses) rather than
-            // trusting a possibly-inconsistent second response. Not a hash
-            // of the raw bytes directly: that would be the SegWit wtxid.
-            let raw = try Data(hexString: rawTransactionHex)
-            return try bitcoinDecodeTransaction(raw: raw).txid
+        do {
+            _ = try await RequestChannel.ambient.send(
+                request,
+                to: KnownEndpoints.rest(endpoint),
+                replay: .submission,
+                session: session,
+                log: log
+            )
+        } catch let TransportError.status(reply) where BitcoinClient.isDuplicate(reply.excerpt) {
+            // The server has it from an earlier broadcast.
         }
+
+        return .accepted
     }
 
     // MARK: - Private helpers
 
     private func get<T: Decodable>(_ path: String) async throws -> T {
-        let data = try await requestData(.get(endpoint: endpoint, path: path))
+        let data = try await requestData(path)
 
         do {
             // Every snake_case JSON field already has an explicit
@@ -177,95 +168,13 @@ struct EsploraClient: Sendable {
         }
     }
 
-    private func requestData(_ target: EsploraAPI) async throws -> Data {
-        let provider: MoyaProvider<EsploraAPI> = RateGateRegistry.shared.makeProvider(
-            origin: origin,
-            provider: .esplora,
-            configuration: session.configuration
-        )
-
-        do {
-            return try await provider.requestData(target)
-        } catch let error as MoyaError {
-            throw Self.mapError(error)
+    private func requestData(_ path: String) async throws -> Data {
+        try await translatingErrors {
+            try await RequestChannel.ambient.send(
+                URLRequest(url: endpoint.appending(path: path)),
+                to: KnownEndpoints.rest(endpoint),
+                session: session
+            ).data
         }
     }
-
-    /// `origin`: scheme + host + explicit port only (not a default one) —
-    /// matches ``RateGateRegistry``'s keying.
-    private var origin: String {
-        var components = URLComponents()
-        components.scheme = endpoint.scheme
-        components.host = endpoint.host
-        components.port = endpoint.port
-        return components.string ?? endpoint.absoluteString
-    }
-
-    private static func mapError(_ error: MoyaError) -> BlockchainClientError {
-        switch error {
-        case let .statusCode(response):
-            return invalidResponse(response)
-        case let .underlying(underlying, response):
-            guard let response else {
-                return .transportError(reason: underlying.localizedDescription)
-            }
-
-            return invalidResponse(response)
-        default:
-            return .transportError(reason: error.localizedDescription)
-        }
-    }
-
-    private static func invalidResponse(_ response: Moya.Response) -> BlockchainClientError {
-        let body = String(data: response.data, encoding: .utf8) ?? ""
-        return .invalidResponse(reason: "HTTP \(response.statusCode): \(body)")
-    }
-
-    private static func looksLikeAlreadyKnown(_ reason: String) -> Bool {
-        // Bitcoin Core's mempool reject reason is hyphenated
-        // ("txn-already-known"); its already-confirmed rejection reads as
-        // a normal sentence ("Transaction already in block chain").
-        // Esplora/electrs-based backends generally proxy one of these
-        // verbatim.
-        ["already-known", "already known", "already in block chain", "already have transaction"].contains {
-            reason.localizedCaseInsensitiveContains($0)
-        }
-    }
-}
-
-private enum EsploraAPI: TargetType {
-    case get(endpoint: URL, path: String)
-    case postPlainText(endpoint: URL, path: String, body: String)
-
-    var baseURL: URL {
-        switch self {
-        case let .get(endpoint, _), let .postPlainText(endpoint, _, _): endpoint
-        }
-    }
-
-    var path: String {
-        switch self {
-        case let .get(_, path), let .postPlainText(_, path, _): path
-        }
-    }
-
-    var method: Moya.Method {
-        switch self {
-        case .get: .get
-        case .postPlainText: .post
-        }
-    }
-
-    var headers: [String: String]? { nil }
-
-    var task: Moya.Task {
-        switch self {
-        case .get: .requestPlain
-        case let .postPlainText(_, _, body): .requestData(Data(body.utf8))
-        }
-    }
-
-    var validationType: ValidationType { .successCodes }
-
-    var sampleData: Data { Data() }
 }

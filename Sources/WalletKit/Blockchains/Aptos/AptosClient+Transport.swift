@@ -5,9 +5,8 @@
 //  Copyright © 2026 Reefr Wallet. All rights reserved.
 //
 
-import Alamofire
 import Foundation
-import Moya
+import RequestPool
 
 // MARK: - Transport
 
@@ -24,13 +23,10 @@ extension AptosClient {
         "invalid_transaction_update", "sequence_number_too_old", "transaction_already_in_mempool"
     ]
 
-    var headers: [String: String] {
-        var headers = ["Accept": "application/json"]
-        if let apiKey {
-            headers["Authorization"] = "Bearer \(apiKey)"
-        }
-
-        return headers
+    /// Whether the node refused a transaction because it already has it.
+    static func isDuplicate(_ reply: HTTPReply) -> Bool {
+        (try? JSONDecoder().decode(NodeErrorResponse.self, from: reply.data))?.errorCode
+            .map(alreadySubmittedCodes.contains) ?? false
     }
 
     func url(_ path: String) -> URL {
@@ -38,7 +34,7 @@ extension AptosClient {
     }
 
     func get<Response: Decodable>(_ path: String) async throws -> Response {
-        let data = try await requestData(.get(url: url(path), headers: headers))
+        let data = try await requestData(request(url(path)))
 
         do {
             return try JSONDecoder().decode(Response.self, from: data)
@@ -47,51 +43,51 @@ extension AptosClient {
         }
     }
 
-    func requestData(_ target: AptosAPI) async throws -> Data {
-        let configuration = session.configuration
-        configuration.timeoutIntervalForRequest = Self.callTimeout
-        let provider: MoyaProvider<AptosAPI> = RateGateRegistry.shared.makeProvider(
-            origin: origin,
-            provider: .aptosLabs,
-            configuration: configuration
-        )
+    /// A GET without `body`, otherwise a POST.
+    func request(_ url: URL, contentType: String? = nil, body: Data? = nil) -> URLRequest {
+        var request = URLRequest(url: url, timeoutInterval: Self.callTimeout)
+        request.httpBody = body
+        request.httpMethod = body == nil ? "GET" : "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        request.setValue(apiKey.map { "Bearer \($0)" }, forHTTPHeaderField: "Authorization")
+        return request
+    }
 
+    /// Sends a request that must not change anything.
+    func requestData(_ request: URLRequest) async throws -> Data {
         do {
-            return try await provider.requestData(target)
-        } catch let error as MoyaError {
-            throw Self.mapError(error)
+            return try await send(request, replay: .reads)
+        } catch {
+            throw Self.translated(error)
         }
     }
 
-    /// Scheme + host + explicit port, matching ``RateGateRegistry``'s keying.
-    private var origin: String {
-        var components = URLComponents()
-        components.scheme = endpoint.scheme
-        components.host = endpoint.host
-        components.port = endpoint.port
-        return components.string ?? endpoint.absoluteString
+    /// Leaves RequestPool's errors as they are.
+    func send(_ request: URLRequest, replay: ReplayPolicy, log: AttemptLog? = nil) async throws -> Data {
+        try await RequestChannel.ambient.send(
+            request,
+            to: KnownEndpoints.rest(request.url ?? endpoint, key: apiKey),
+            replay: replay,
+            session: session,
+            log: log
+        ).data
     }
 
-    private static func mapError(_ error: MoyaError) -> any Swift.Error {
-        let response: Moya.Response? = switch error {
-        case let .statusCode(response): response
-        case let .underlying(_, response): response
-        default: nil
+    static func translated(_ error: any Swift.Error) -> any Swift.Error {
+        guard case let TransportError.status(reply) = error else {
+            return BlockchainClientError.translated(error)
         }
 
-        guard let response else {
-            return BlockchainClientError.transportError(reason: error.localizedDescription)
-        }
-
-        if response.statusCode == 404 {
+        if reply.status == 404 {
             return AptosHTTPError.notFound
         }
 
-        let body = try? JSONDecoder().decode(NodeErrorResponse.self, from: response.data)
+        let body = try? JSONDecoder().decode(NodeErrorResponse.self, from: reply.data)
         return AptosHTTPError.rejected(
-            status: response.statusCode,
+            status: reply.status,
             errorCode: body?.errorCode,
-            message: body?.message ?? String(data: response.data, encoding: .utf8) ?? ""
+            message: body?.message ?? reply.excerpt
         )
     }
 }
@@ -103,43 +99,6 @@ extension AptosHTTPError: LocalizedError {
         case let .rejected(status, _, message): "Aptos node rejected the request (HTTP \(status)): \(message)"
         }
     }
-}
-
-enum AptosAPI: TargetType {
-    case get(url: URL, headers: [String: String])
-    case post(url: URL, headers: [String: String], body: Data)
-
-    var baseURL: URL {
-        switch self {
-        case let .get(url, _), let .post(url, _, _): url
-        }
-    }
-
-    var path: String { "" }
-
-    var method: Moya.Method {
-        switch self {
-        case .get: .get
-        case .post: .post
-        }
-    }
-
-    var headers: [String: String]? {
-        switch self {
-        case let .get(_, headers), let .post(_, headers, _): headers
-        }
-    }
-
-    var task: Moya.Task {
-        switch self {
-        case .get: .requestPlain
-        case let .post(_, _, body): .requestData(body)
-        }
-    }
-
-    var validationType: ValidationType { .successCodes }
-
-    var sampleData: Data { Data() }
 }
 
 private struct NodeErrorResponse: Decodable {

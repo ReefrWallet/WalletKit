@@ -78,6 +78,10 @@ let transactionHash = try await client.broadcast(signedTransaction)
 confirmation. Continue observing the transaction or refresh the account state
 until the required confirmation policy is met.
 
+If it throws ``BroadcastError/outcomeUnknown(identifier:reason:)``, the
+transaction may have been accepted. Look the identifier up before sending a
+replacement.
+
 ## See Also
 
 - ``EthereumRPCClient``

@@ -6,9 +6,8 @@
 //  Copyright © 2026 Reefr Wallet. All rights reserved.
 //
 
-import Alamofire
 import Foundation
-import Moya
+import RequestPool
 
 /// Stakewiz's public validator list: names, logos, commission and APY.
 enum SolanaStakewiz {
@@ -41,28 +40,13 @@ enum SolanaStakewiz {
         }
     }
 
-    static func validators(endpoint: URL, session: URLSession) async throws -> Data {
-        let origin = endpoint.host.map { "\(endpoint.scheme ?? "https")://\($0)" } ?? endpoint.absoluteString
-        let provider: MoyaProvider<API> = RateGateRegistry.shared.makeProvider(
-            origin: origin,
-            provider: .stakewiz,
-            configuration: session.configuration
-        )
-
-        do {
-            return try await provider.requestData(API(endpoint: endpoint))
-        } catch let error as MoyaError {
-            throw BlockchainClientError.transportError(reason: error.localizedDescription)
+    static func validators(endpoint: URL, session: URLSession?) async throws -> Data {
+        try await translatingErrors {
+            try await RequestChannel.ambient.send(
+                URLRequest(url: endpoint.appending(path: "validators")),
+                to: KnownEndpoints.rest(endpoint),
+                session: session
+            ).data
         }
-    }
-
-    private struct API: TargetType {
-        let endpoint: URL
-
-        var baseURL: URL { endpoint }
-        var headers: [String: String]? { nil }
-        var method: Moya.Method { .get }
-        var path: String { "validators" }
-        var task: Moya.Task { .requestPlain }
     }
 }

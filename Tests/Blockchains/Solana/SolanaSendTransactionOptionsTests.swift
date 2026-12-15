@@ -13,12 +13,27 @@ import Testing
 // this suite would race those shared statics.
 @Suite(.serialized)
 struct SolanaSendTransactionOptionsTests {
+    private static let signature = Data(repeating: 0xAB, count: 64)
+    /// One signature and the shortest message: a header, the payer, a blockhash and no instructions.
+    private static let signed = Data([1]) + signature + Data([1, 0, 0, 1]) + Data(repeating: 1, count: 32)
+        + Data(repeating: 9, count: 32) + Data([0])
+
     private let endpoint = URL(string: "https://example.com/rpc")!
 
     private func configDict(from body: Data) throws -> [String: Any] {
         let envelope = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
         let params = try #require(envelope["params"] as? [Any])
         return try #require(params.last as? [String: Any])
+    }
+
+    /// The node took the transaction, so the caller must keep its signature.
+    private func expectUnknown(_ error: BroadcastError?, sourceLocation: SourceLocation = #_sourceLocation) {
+        guard case let .outcomeUnknown(identifier, _)? = error else {
+            Issue.record("expected .outcomeUnknown, got \(String(describing: error))", sourceLocation: sourceLocation)
+            return
+        }
+
+        #expect(identifier == Base58.encode(Self.signature), sourceLocation: sourceLocation)
     }
 
     @Test func defaultOptionsOmitUnsetFieldsAndDefaultPreflightCommitmentToConfirmed() async throws {
@@ -28,7 +43,7 @@ struct SolanaSendTransactionOptionsTests {
 
         let client = SolanaRPCClient(endpoint: endpoint, session: stub.urlSession)
 
-        _ = try await client.sendTransaction(Data([0x01]))
+        _ = try await client.sendTransaction(Self.signed)
 
         let config = try configDict(from: try #require(stub.capturedBody))
         #expect(config["encoding"] as? String == "base64")
@@ -46,7 +61,7 @@ struct SolanaSendTransactionOptionsTests {
         let client = SolanaRPCClient(endpoint: endpoint, session: stub.urlSession)
 
         _ = try await client.sendTransaction(
-            Data([0x01]),
+            Self.signed,
             options: SolanaSendTransactionOptions(
                 maxRetries: 5, minContextSlot: 1_000, preflightCommitment: .finalized, skipPreflight: true
             )
@@ -73,9 +88,9 @@ struct SolanaSendTransactionOptionsTests {
         let client = SolanaRPCClient(endpoint: endpoint, session: stub.urlSession)
 
         let signature = try await client.sendTransaction(
-            Data([0x01]), options: SolanaSendTransactionOptions(commitment: .confirmed)
+            Self.signed, options: SolanaSendTransactionOptions(commitment: .confirmed)
         )
-        #expect(signature == "sig123")
+        #expect(signature == Base58.encode(Self.signature))
     }
 
     @Test func confirmationSucceedsWhenThePolledStatusExceedsTheRequestedCommitment() async throws {
@@ -90,9 +105,9 @@ struct SolanaSendTransactionOptionsTests {
         let client = SolanaRPCClient(endpoint: endpoint, session: stub.urlSession)
 
         let signature = try await client.sendTransaction(
-            Data([0x01]), options: SolanaSendTransactionOptions(commitment: .confirmed)
+            Self.signed, options: SolanaSendTransactionOptions(commitment: .confirmed)
         )
-        #expect(signature == "sig123")
+        #expect(signature == Base58.encode(Self.signature))
     }
 
     @Test func confirmationThrowsWhenTheTransactionFailsOnChain() async throws {
@@ -105,12 +120,14 @@ struct SolanaSendTransactionOptionsTests {
         ])
         let client = SolanaRPCClient(endpoint: endpoint, session: stub.urlSession)
 
-        await #expect(throws: BlockchainClientError.self) {
+        let error = await #expect(throws: BroadcastError.self) {
             _ = try await client.sendTransaction(
-                Data([0x01]),
+                Self.signed,
                 options: SolanaSendTransactionOptions(commitment: .confirmed)
             )
         }
+
+        expectUnknown(error)
     }
 
     @Test func confirmationTimesOutIfTheCommitmentIsNeverReached() async throws {
@@ -127,12 +144,14 @@ struct SolanaSendTransactionOptionsTests {
         ])
         let client = SolanaRPCClient(endpoint: endpoint, session: stub.urlSession)
 
-        await #expect(throws: BlockchainClientError.self) {
+        let error = await #expect(throws: BroadcastError.self) {
             _ = try await client.sendTransaction(
-                Data([0x01]),
+                Self.signed,
                 options: SolanaSendTransactionOptions(commitment: .confirmed)
             )
         }
+
+        expectUnknown(error)
     }
 
     @Test func noConfirmationWaitWhenNoCommitmentIsRequested() async throws {
@@ -147,7 +166,7 @@ struct SolanaSendTransactionOptionsTests {
 
         let client = SolanaRPCClient(endpoint: endpoint, session: stub.urlSession)
 
-        let signature = try await client.sendTransaction(Data([0x01]))
-        #expect(signature == "sig123")
+        let signature = try await client.sendTransaction(Self.signed)
+        #expect(signature == Base58.encode(Self.signature))
     }
 }

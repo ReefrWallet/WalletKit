@@ -5,6 +5,7 @@
 
 import Foundation
 import Network
+import RequestPool
 
 /// Actor-isolated transport for the Electrum wire protocol:
 /// newline-delimited JSON-RPC 2.0 over TCP or TLS, via `Network.framework`
@@ -36,10 +37,8 @@ actor ElectrumConnection {
     private let host: NWEndpoint.Host
     private let port: NWEndpoint.Port
     private let useTLS: Bool
-    private let rateOrigin: String
+    private let endpoint: RequestEndpoint
     private let sendOverride: (@Sendable (String, [Any]) async throws -> Any)?
-    /// Substituted by tests.
-    private(set) var retryContext = QuotaRetryContext()
     private var connection: NWConnection?
     private var state: ConnectionState = .idle
     private var receiveBuffer = Data()
@@ -65,16 +64,12 @@ actor ElectrumConnection {
         self.host = NWEndpoint.Host(host)
         self.port = endpointPort
         self.useTLS = useTLS
-        rateOrigin = "electrum://\(host):\(port)"
+        endpoint = KnownEndpoints.electrum(host: host, port: port)
         self.sendOverride = sendOverride
     }
 
     deinit {
         connection?.cancel()
-    }
-
-    func setRetryContext(_ context: QuotaRetryContext) {
-        retryContext = context
     }
 
     /// Establishes the connection if it isn't already, waiting until it's
@@ -117,45 +112,64 @@ actor ElectrumConnection {
         receiveNext()
     }
 
-    /// Sends a single JSON-RPC request and awaits its `result`, as the
-    /// raw decoded JSON value (`String`/`NSNumber`/`[Any]`/`[String: Any]`/
-    /// `NSNull`) — callers extract the shape they expect.
+    /// Sends a single JSON-RPC request, which must not change anything, and
+    /// awaits its `result`, as the raw decoded JSON value
+    /// (`String`/`NSNumber`/`[Any]`/`[String: Any]`/`NSNull`) — callers
+    /// extract the shape they expect.
     ///
     /// - Throws: ``BlockchainClientError`` on a transport failure, or if
     ///   the server returns a JSON-RPC `error` object.
     func call(method: String, params: [Any]) async throws -> Any {
-        // A broadcast may have landed even when its reply is a quota error: never replay it.
-        let retries = method == "blockchain.transaction.broadcast" ? 0 : Self.maxQuotaRetries
-
-        return try await QuotaRetry.run(
-            retryContext,
-            origin: rateOrigin,
-            provider: .electrum,
-            retries: retries
-        ) {
-            if let sendOverride {
-                return try await sendOverride(method, params)
-            }
-
-            return try await send(method: method, params: params)
+        try await translatingErrors {
+            try await perform(method: method, params: params, replay: .reads, log: nil)
         }
     }
 
-    private static let maxQuotaRetries = 3
+    /// Broadcasts a transaction. For ``Submission``, so errors aren't translated.
+    func submit(rawTransactionHex: String, log: AttemptLog) async throws {
+        _ = try await perform(
+            method: "blockchain.transaction.broadcast",
+            params: [rawTransactionHex],
+            replay: .never,
+            log: log
+        )
+    }
 
-    /// Server replies that mean the session is over its resource budget. ElectrumX
-    /// answers `-101 "excessive resource usage"` and then closes the session;
-    /// Fulcrum sends no error, it drops the connection (a transport failure).
-    static func isQuotaReply(code: Int, message: String) -> Bool {
-        (code == -101 && message.lowercased().contains("excessive resource usage"))
-            || QuotaSignal.detect(code: code, message: message, data: nil) != nil
+    private func perform(method: String, params: [Any], replay: ReplayPolicy, log: AttemptLog?) async throws -> Any {
+        let params = JSONBox(value: params)
+        let scope = endpoint.rateScope.id
+
+        return try await RequestChannel.ambient.perform(
+            on: endpoint,
+            replay: replay,
+            log: log,
+            classify: { error in
+                switch error {
+                case BlockchainClientError.quotaExceeded: .quota(.rate(scope))
+                case BlockchainClientError.rpcError: .failed
+                case is ConnectionFailure: .unreachable
+                default: .lost
+                }
+            },
+            operation: { [self] in
+                if let sendOverride {
+                    return JSONBox(value: try await sendOverride(method, params.value))
+                }
+
+                return JSONBox(value: try await send(method: method, params: params.value))
+            }
+        ).value
     }
 
     private func send(method: String, params: [Any]) async throws -> Any {
-        try await connect()
+        do {
+            try await connect()
+        } catch {
+            throw ConnectionFailure(reason: error.localizedDescription)
+        }
 
         guard let connection else {
-            throw BlockchainClientError.transportError(reason: "connection reset")
+            throw ConnectionFailure(reason: "connection reset")
         }
 
         let id = nextRequestId
@@ -355,9 +369,10 @@ actor ElectrumConnection {
             if let errorObject = object["error"] as? [String: Any] {
                 let code = errorObject["code"] as? Int ?? 0
                 let message = errorObject["message"] as? String ?? "\(errorObject)"
-                let error: BlockchainClientError = Self.isQuotaReply(code: code, message: message)
-                    ? .quotaExceeded(code: code, message: message, retryAfter: nil)
-                    : .rpcError(code: code, message: message)
+                let signal = endpoint.signal(for: .rpcError(JSONRPCError(code: code, message: message)))
+                let error: BlockchainClientError = signal == nil
+                    ? .rpcError(code: code, message: message)
+                    : .quotaExceeded(code: code, message: message, retryAfter: nil)
 
                 continuation.resume(throwing: error)
                 return
@@ -374,4 +389,9 @@ actor ElectrumConnection {
             for subscriber in methodSubscribers.values { subscriber.onNotification(params) }
         }
     }
+}
+
+/// Decoded JSON, which is never mutated.
+private struct JSONBox<Value>: @unchecked Sendable {
+    let value: Value
 }

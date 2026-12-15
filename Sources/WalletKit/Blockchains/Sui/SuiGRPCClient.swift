@@ -10,6 +10,7 @@ import BigInt
 import Foundation
 import GRPCCore
 import GRPCNIOTransportHTTP2Posix
+import RequestPool
 import SwiftProtobuf
 import WalletKitGRPC
 
@@ -19,8 +20,6 @@ public struct SuiGRPCClient: Sendable {
     private let port: Int
     private let useTLS: Bool
     private let rpcTimeout: Int
-    /// Substituted by tests.
-    var retryContext = QuotaRetryContext()
 
     /// Creates a client for the gRPC full node at `host`.
     ///
@@ -58,7 +57,7 @@ public struct SuiGRPCClient: Sendable {
                 $0.coinType = coinType
             }
 
-            let response = try await rpc(.read) {
+            let response = try await rpc {
                 try await client.getBalance(
                     request: ClientRequest(message: request),
                     options: self.callOptions
@@ -75,7 +74,7 @@ public struct SuiGRPCClient: Sendable {
                 $0.owner = address.string
             }
 
-            let response = try await rpc(.read) {
+            let response = try await rpc {
                 try await client.listBalances(
                     request: ClientRequest(message: request),
                     options: self.callOptions
@@ -98,7 +97,7 @@ public struct SuiGRPCClient: Sendable {
                 $0.coinType = coinType
             }
 
-            let response = try await rpc(.read) {
+            let response = try await rpc {
                 try await client.getCoinInfo(
                     request: ClientRequest(message: request),
                     options: self.callOptions
@@ -142,7 +141,7 @@ public struct SuiGRPCClient: Sendable {
                 $0.owner = owner.string
             }
 
-            let response = try await rpc(.read) {
+            let response = try await rpc {
                 try await client.listOwnedObjects(
                     request: ClientRequest(message: request),
                     options: self.callOptions
@@ -178,7 +177,7 @@ public struct SuiGRPCClient: Sendable {
                 }
             }
 
-            let response = try await rpc(.read) {
+            let response = try await rpc {
                 try await client.getObject(
                     request: ClientRequest(message: request),
                     options: self.callOptions
@@ -216,7 +215,7 @@ public struct SuiGRPCClient: Sendable {
                 }
             }
 
-            let response = try await rpc(.read) {
+            let response = try await rpc {
                 try await client.batchGetObjects(
                     request: ClientRequest(message: request),
                     options: self.callOptions
@@ -275,7 +274,7 @@ public struct SuiGRPCClient: Sendable {
                 $0.name = name
             }
 
-            let response = try await rpc(.read) {
+            let response = try await rpc {
                 try await client.getFunction(
                     request: ClientRequest(message: request),
                     options: self.callOptions
@@ -342,38 +341,13 @@ public struct SuiGRPCClient: Sendable {
     ///     ``SuiPKeySigner/sign(transaction:)``.
     ///   - signature: The serialized signature over `transactionData`,
     ///     e.g. from ``SuiPKeySigner/sign(transaction:)``.
-    /// - Returns: The executed transaction's digest.
-    /// - Throws: ``BlockchainClientError`` on a transport, RPC, or
-    ///   decoding failure.
-    public func broadcast(transactionData: Data, signature: Data) async throws -> String {
-        try await withTransactionExecutionServiceClient { client in
-            let request = Sui_Rpc_V2_ExecuteTransactionRequest.with {
-                $0.transaction = Sui_Rpc_V2_Transaction.with {
-                    $0.bcs = Sui_Rpc_V2_Bcs.with { $0.value = transactionData }
-                }
-
-                $0.signatures = [
-                    Sui_Rpc_V2_UserSignature.with {
-                        $0.bcs = Sui_Rpc_V2_Bcs.with { $0.value = signature }
-                    }
-
-                ]
-
-                // The default read mask (`effects.status,checkpoint`) omits
-                // `digest` entirely, so without this the returned digest is
-                // empty and unusable for a follow-up `GetTransaction` call.
-                $0.readMask.paths = ["digest"]
-            }
-
-            let response = try await rpc(.submit) {
-                try await client.executeTransaction(
-                    request: ClientRequest(message: request),
-                    options: self.callOptions
-                )
-            }
-
-            return response.transaction.digest
-        }
+    /// - Returns: The executed transaction's digest, as the node reports it.
+    /// - Throws: ``BroadcastError``.
+    public func broadcast(transactionData: Data, signature: Data) async throws(BroadcastError) -> String {
+        // The default read mask (`effects.status,checkpoint`) omits
+        // `digest` entirely, so without this the returned digest is
+        // empty and unusable for a follow-up `GetTransaction` call.
+        try await execute(transactionData: transactionData, signature: signature, paths: ["digest"]).digest
     }
 
     /// Executes a signed transaction exactly like ``broadcast(transactionData:signature:)``,
@@ -394,36 +368,62 @@ public struct SuiGRPCClient: Sendable {
     ///   - signature: The serialized signature over `transactionData`.
     /// - Returns: The executed transaction's digest and raw BCS-encoded
     ///   `TransactionEffects`.
-    /// - Throws: ``BlockchainClientError`` on a transport, RPC, or
-    ///   decoding failure.
+    /// - Throws: ``BroadcastError``.
     public func executeTransactionWithEffects(
         transactionData: Data, signature: Data
-    ) async throws -> (digest: String, effects: Data) {
-        try await withTransactionExecutionServiceClient { client in
-            let request = Sui_Rpc_V2_ExecuteTransactionRequest.with {
-                $0.transaction = Sui_Rpc_V2_Transaction.with {
-                    $0.bcs = Sui_Rpc_V2_Bcs.with { $0.value = transactionData }
-                }
+    ) async throws(BroadcastError) -> (digest: String, effects: Data) {
+        let transaction = try await execute(
+            transactionData: transactionData,
+            signature: signature,
+            paths: ["digest", "transaction.effects.bcs"]
+        )
 
-                $0.signatures = [
-                    Sui_Rpc_V2_UserSignature.with {
-                        $0.bcs = Sui_Rpc_V2_Bcs.with { $0.value = signature }
-                    }
+        return (digest: transaction.digest, effects: transaction.effects.bcs.value)
+    }
 
-                ]
+    /// The digest of a transaction, which is its identifier.
+    static func identifier(of transactionData: Data) -> String {
+        Base58.encode(SuiProgrammableTransaction.digest(ofTransactionData: transactionData))
+    }
 
-                $0.readMask.paths = ["digest", "transaction.effects.bcs"]
+    private func execute(
+        transactionData: Data,
+        signature: Data,
+        paths: [String]
+    ) async throws(BroadcastError) -> Sui_Rpc_V2_ExecutedTransaction {
+        let request = Sui_Rpc_V2_ExecuteTransactionRequest.with {
+            $0.transaction = Sui_Rpc_V2_Transaction.with {
+                $0.bcs = Sui_Rpc_V2_Bcs.with { $0.value = transactionData }
             }
 
-            let response = try await rpc(.submit) {
+            $0.signatures = [
+                Sui_Rpc_V2_UserSignature.with {
+                    $0.bcs = Sui_Rpc_V2_Bcs.with { $0.value = signature }
+                }
+            ]
+
+            $0.readMask.paths = paths
+        }
+
+        let client = try preparingBroadcast {
+            Sui_Rpc_V2_TransactionExecutionService.Client(wrapping: try grpcClient())
+        }
+
+        var transaction = Sui_Rpc_V2_ExecutedTransaction()
+        let submission = Submission(identifier: Self.identifier(of: transactionData), translate: Self.remapped)
+
+        _ = try await submission.run { log in
+            transaction = try await rpc(replay: .never, log: log) {
                 try await client.executeTransaction(
                     request: ClientRequest(message: request),
                     options: self.callOptions
                 )
-            }
+            }.transaction
 
-            return (digest: response.transaction.digest, effects: response.transaction.effects.bcs.value)
+            return .accepted
         }
+
+        return transaction
     }
 
     /// The pooled, long-lived gRPC client for this endpoint (see
@@ -475,41 +475,31 @@ public struct SuiGRPCClient: Sendable {
 }
 
 extension SuiGRPCClient {
-    /// Runs `body`, translating a thrown `RPCError` (a gRPC `Status` the node
-    /// returned) into ``BlockchainClientError/rpcError(code:message:)``.
-    /// Already-thrown `BlockchainClientError`s (e.g. from `grpcClient()`) pass
-    /// through unchanged.
+    /// Runs `body`, translating what it throws with ``remapped(_:)``.
     func withRemappedErrors<Result: Sendable>(_ body: () async throws -> Result) async throws -> Result {
         do {
             return try await body()
-        } catch let error as BlockchainClientError {
-            throw error
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch let error as RPCError where error.code == .resourceExhausted {
-            throw BlockchainClientError.quotaExceeded(
-                code: error.code.rawValue,
-                message: error.message,
-                retryAfter: nil
-            )
-        } catch let error as RPCError {
-            throw BlockchainClientError.rpcError(code: error.code.rawValue, message: error.message)
         } catch {
-            throw BlockchainClientError.transportError(reason: error.localizedDescription)
+            throw Self.remapped(error)
+        }
+    }
+
+    /// Translates an `RPCError` (a gRPC `Status` the node returned) into
+    /// ``BlockchainClientError/rpcError(code:message:)``, and RequestPool's errors as everywhere else.
+    static func remapped(_ error: any Error) -> any Error {
+        switch BlockchainClientError.translated(error) {
+        case let error as BlockchainClientError: error
+        case is CancellationError: CancellationError()
+        case let error as RPCError where error.code == .resourceExhausted:
+            BlockchainClientError.quotaExceeded(code: error.code.rawValue, message: error.message, retryAfter: nil)
+        case let error as RPCError:
+            BlockchainClientError.rpcError(code: error.code.rawValue, message: error.message)
+        default: BlockchainClientError.transportError(reason: error.localizedDescription)
         }
     }
 }
 
 extension SuiGRPCClient {
-    enum RPCKind {
-        /// Safe to replay after a quota error.
-        case read
-        /// Submits a transaction: reports quota but is never replayed.
-        case submit
-    }
-
-    static let maxQuotaRetries = 3
-
     /// Lists all owned `Coin<coinType>` objects for `address`, sorted by
     /// balance descending (largest first).
     ///
@@ -543,7 +533,7 @@ extension SuiGRPCClient {
                     if !pageToken.isEmpty { $0.pageToken = pageToken }
                 }
 
-                let response = try await rpc(.read) {
+                let response = try await rpc {
                     try await stateClient.listOwnedObjects(
                         request: ClientRequest(message: pageRequest),
                         options: self.callOptions
@@ -579,7 +569,7 @@ extension SuiGRPCClient {
                 $0.readMask = Google_Protobuf_FieldMask.with { $0.paths = ["reference_gas_price"] }
             }
 
-            let response = try await rpc(.read) {
+            let response = try await rpc {
                 try await ledger.getEpoch(
                     request: ClientRequest(message: request),
                     options: self.callOptions
@@ -617,7 +607,7 @@ extension SuiGRPCClient {
                 }
             }
 
-            let response = try await rpc(.read) {
+            let response = try await rpc {
                 try await client.simulateTransaction(
                     request: ClientRequest(message: request),
                     options: self.callOptions
@@ -628,30 +618,41 @@ extension SuiGRPCClient {
         }
     }
 
-    var rateOrigin: String {
-        "grpc://\(host):\(port)"
+    var endpoint: RequestEndpoint {
+        KnownEndpoints.sui(host: host, port: port)
     }
 
-    /// Runs one RPC attempt per gate slot, in the calling task's ``RequestLane``.
-    /// A `resource_exhausted` status slows the origin's gate; a `.read` is
-    /// replayed (only this call, not a pagination loop around it) with backoff,
-    /// a `.submit` is not. Sits inside the service closures, so a cancelled
-    /// queued acquisition stays a `CancellationError` rather than a recorded failure.
-    func rpc<Response>(_ kind: RPCKind, _ call: () async throws -> Response) async throws -> Response {
-        try await QuotaRetry.run(
-            retryContext,
-            origin: rateOrigin,
-            provider: .suiGRPC,
-            retries: kind == .read ? Self.maxQuotaRetries : 0
-        ) {
-            do {
-                return try await call()
-            } catch let error as RPCError where error.code == .resourceExhausted {
-                throw BlockchainClientError.quotaExceeded(
-                    code: error.code.rawValue,
-                    message: error.message,
-                    retryAfter: nil
-                )
+    /// Sends one request, on the calling activity's channel. Only this call is sent again after a quota
+    /// refusal, not a pagination loop around it.
+    func rpc<Response: Sendable>(
+        replay: ReplayPolicy = .reads,
+        log: AttemptLog? = nil,
+        _ call: @escaping @Sendable () async throws -> Response
+    ) async throws -> Response {
+        try await RequestChannel.ambient.perform(
+            on: endpoint,
+            replay: replay,
+            log: log,
+            classify: Self.classifier(endpoint.rateScope.id),
+            operation: call
+        )
+    }
+
+    /// Says what an error means for the node at `scope`.
+    static func classifier(_ scope: ScopeId) -> @Sendable (any Error) -> AttemptOutcome {
+        { error in
+            switch error {
+            case let error as RPCError:
+                switch error.code {
+                case .resourceExhausted: .quota(.rate(scope))
+                // The node judged the request. With any other status it may have executed it.
+                case .alreadyExists, .failedPrecondition, .invalidArgument, .notFound, .outOfRange,
+                     .permissionDenied, .unauthenticated, .unimplemented: .failed
+                default: .lost
+                }
+
+            case BlockchainClientError.quotaExceeded: .quota(.rate(scope))
+            default: .lost
             }
         }
     }

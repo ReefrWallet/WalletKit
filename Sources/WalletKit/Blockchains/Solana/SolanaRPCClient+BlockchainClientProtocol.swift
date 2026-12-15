@@ -127,7 +127,15 @@ extension SolanaRPCClient: BlockchainClientProtocol {
     /// - Returns: The transaction's signature, Base58-encoded — Solana
     ///   has no separate transaction hash; the signature itself is the
     ///   identifier.
-    public func broadcast(transaction: Data, signature: Data) async throws -> String {
+    public func broadcast(transaction: Data, signature: Data) async throws(BroadcastError) -> String {
+        try await sendTransaction(preparingBroadcast { try wireTransaction(transaction, signature: signature) })
+    }
+
+    public func identifier(transaction: Data, signature: Data) throws -> String {
+        try Self.identifier(of: wireTransaction(transaction, signature: signature))
+    }
+
+    private func wireTransaction(_ transaction: Data, signature: Data) throws -> Data {
         guard signature.count == 64 else {
             throw WalletKitError.signingFailed(reason: "A Solana signature must be 64 bytes.")
         }
@@ -138,7 +146,7 @@ extension SolanaRPCClient: BlockchainClientProtocol {
         wire.append(signature)
         wire.append(envelope.message)
 
-        return try await sendTransaction(wire)
+        return wire
     }
 
     /// Extracts `(computeUnitLimit, microLamportsPrice)` from any

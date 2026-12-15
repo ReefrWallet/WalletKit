@@ -80,10 +80,16 @@ public protocol BlockchainClientProtocol: Sendable {
     ///   - transaction: The unsigned transaction bytes, when required by the
     ///     chain.
     ///   - signature: The signed transaction data.
-    /// - Returns: The transaction identifier.
-    /// - Throws: ``BlockchainClientError`` on a transport or RPC failure, or
-    ///   when the node rejects the transaction.
-    func broadcast(transaction: Data, signature: Data) async throws -> String
+    /// - Returns: The transaction identifier, as from
+    ///   ``identifier(transaction:signature:)``.
+    /// - Throws: ``BroadcastError``, which says whether the transaction may
+    ///   have been accepted.
+    func broadcast(transaction: Data, signature: Data) async throws(BroadcastError) -> String
+
+    /// The identifier a transaction will have, computed offline from what
+    /// ``broadcast(transaction:signature:)`` takes. Save it before
+    /// broadcasting, so a transaction with an unknown outcome isn't lost.
+    func identifier(transaction: Data, signature: Data) throws -> String
 
     /// Returns one bounded page of account activity. The cursor is opaque and
     /// must be persisted unchanged by callers.

@@ -39,7 +39,7 @@ public actor BitcoinClient {
     /// Creates a client backed by an Esplora-compatible REST API at
     /// `endpoint`, sharing discovered addresses with every other client
     /// for the same endpoint and `session`.
-    public init(esploraEndpoint endpoint: URL, session: URLSession = .shared, network: BitcoinNetwork? = nil) {
+    public init(esploraEndpoint endpoint: URL, session: URLSession? = nil, network: BitcoinNetwork? = nil) {
         self.session = .esplora(endpoint: endpoint, session: session)
         self.network = network
     }

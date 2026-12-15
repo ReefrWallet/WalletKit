@@ -7,6 +7,7 @@
 //
 
 import GRPCCore
+import RequestPool
 import WalletKitGRPC
 
 private struct SuiHistoryCursor: Codable {
@@ -69,7 +70,7 @@ extension SuiGRPCClient {
                 ]
             }
 
-            return try await rpc(.read) {
+            return try await rpc {
                 try await ledger.listTransactions(
                     request: ClientRequest(message: grpcRequest),
                     options: self.callOptions
@@ -127,8 +128,8 @@ extension SuiGRPCClient {
         AsyncThrowingStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
             let task = Task {
                 do {
-                    try await runSubscription(yielding: continuation) { deliver in
-                        try await subscribe(owner, deliver: deliver)
+                    try await runSubscription(yielding: continuation) { onMessage in
+                        try await subscribe(owner, onMessage: onMessage)
                     }
 
                     continuation.finish()
@@ -147,43 +148,37 @@ extension SuiGRPCClient {
         max(requested, lowestAvailable)
     }
 
-    /// Forwards heads from `subscribe`. A quota error before the stream delivers anything
-    /// is retried after the gate's cooldown; once established, a quota error is reported
-    /// and propagated, so the caller's polling fallback waits out the same cooldown.
+    /// Forwards heads from `subscribe`, which reports every message, with or without a head. A quota error
+    /// before the first one is retried after the cooldown; a later one pauses the node and is thrown, so the
+    /// caller's polling fallback waits out the same cooldown.
     func runSubscription(
         yielding continuation: AsyncThrowingStream<BlockchainTransactionHead, any Swift.Error>.Continuation,
-        subscribe: (_ deliver: @escaping (BlockchainTransactionHead) -> Void) async throws -> Void
+        subscribe: @escaping @Sendable (
+            _ onMessage: @escaping @Sendable (BlockchainTransactionHead?) async -> Void
+        ) async throws -> Void
     ) async throws {
-        let registry = retryContext.registry
-
-        for attempt in 0... {
-            try await registry.acquire(origin: rateOrigin, provider: .suiGRPC)
-            let established = EstablishedFlag()
-
-            do {
+        try await withRemappedErrors {
+            try await RequestChannel.ambient.openStream(
+                on: endpoint,
+                replay: .reads,
+                classify: Self.classifier(endpoint.rateScope.id)
+            ) { opened in
                 try await subscribe { head in
-                    established.set()
-                    continuation.yield(head)
-                }
+                    await opened()
 
-                return
-            } catch let error as BlockchainClientError {
-                guard case let .quotaExceeded(_, _, retryAfter) = error else {
-                    throw error
-                }
-
-                let delay = retryAfter ?? retryContext.backoff(attempt)
-                await registry.reportQuotaExceeded(origin: rateOrigin, provider: .suiGRPC, retryAfter: delay)
-
-                guard !established.isSet, attempt < Self.maxQuotaRetries else {
-                    throw error
+                    if let head {
+                        continuation.yield(head)
+                    }
                 }
             }
         }
     }
 
-    /// Opens the gRPC stream and delivers each checkpoint head.
-    func subscribe(_ owner: SuiAddress, deliver: @escaping (BlockchainTransactionHead) -> Void) async throws {
+    /// Opens the gRPC stream and reports each message, with its checkpoint head if it has one.
+    func subscribe(
+        _ owner: SuiAddress,
+        onMessage: @escaping @Sendable (BlockchainTransactionHead?) async -> Void
+    ) async throws {
         try await withSubscriptionServiceClient { service in
             let request = Sui_Rpc_V2_SubscribeTransactionsRequest.with {
                 $0.filter = Self.transactionFilter(owner)
@@ -196,9 +191,11 @@ extension SuiGRPCClient {
             ) { response in
                 for try await message in response.messages {
                     if message.transaction.hasCheckpoint {
-                        deliver(BlockchainTransactionHead(height: message.transaction.checkpoint))
+                        await onMessage(BlockchainTransactionHead(height: message.transaction.checkpoint))
                     } else if message.watermark.hasCheckpoint {
-                        deliver(BlockchainTransactionHead(height: message.watermark.checkpoint))
+                        await onMessage(BlockchainTransactionHead(height: message.watermark.checkpoint))
+                    } else {
+                        await onMessage(nil)
                     }
                 }
             }
@@ -209,7 +206,7 @@ extension SuiGRPCClient {
 private extension SuiGRPCClient {
     func suiServiceInfo() async throws -> Sui_Rpc_V2_GetServiceInfoResponse {
         try await withLedgerServiceClient { ledger in
-            try await rpc(.read) {
+            try await rpc {
                 try await ledger.getServiceInfo(
                     request: ClientRequest(message: Sui_Rpc_V2_GetServiceInfoRequest()),
                     options: self.callOptions
@@ -308,19 +305,5 @@ private extension SuiGRPCClient {
 private extension String {
     var drop0x: Substring {
         hasPrefix("0x") ? dropFirst(2) : Substring(self)
-    }
-}
-
-/// Set once a stream delivers its first message.
-private final class EstablishedFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value = false
-
-    var isSet: Bool {
-        lock.withLock { value }
-    }
-
-    func set() {
-        lock.withLock { value = true }
     }
 }
