@@ -111,9 +111,13 @@ let package = Package(
             name: "WalletKitTests",
             dependencies: [
                 .product(name: "BigInt", package: "BigInt"),
+                .product(name: "GRPCCore", package: "grpc-swift-2"),
+                .product(name: "GRPCNIOTransportHTTP2Posix", package: "grpc-swift-nio-transport"),
+                .product(name: "GRPCProtobuf", package: "grpc-swift-protobuf"),
                 .product(name: "RequestPool", package: "RequestPool"),
                 .product(name: "RequestPoolTestServer", package: "RequestPool"),
                 "WalletKit",
+                "WalletKitGRPC",
                 "WalletKitRust",
                 "WalletKitTesting"
             ],

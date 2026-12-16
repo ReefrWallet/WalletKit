@@ -341,8 +341,8 @@ public struct SuiGRPCClient: Sendable {
     ///     ``SuiPKeySigner/sign(transaction:)``.
     ///   - signature: The serialized signature over `transactionData`,
     ///     e.g. from ``SuiPKeySigner/sign(transaction:)``.
-    /// - Returns: The executed transaction's digest, as the node reports it.
-    /// - Throws: ``BroadcastError``.
+    /// - Returns: The executed transaction's digest.
+    /// - Throws: ``BroadcastError``. The outcome is also unknown if the reply names another transaction or none.
     public func broadcast(transactionData: Data, signature: Data) async throws(BroadcastError) -> String {
         // The default read mask (`effects.status,checkpoint`) omits
         // `digest` entirely, so without this the returned digest is
@@ -367,8 +367,9 @@ public struct SuiGRPCClient: Sendable {
     ///   - transactionData: The raw BCS-encoded `TransactionData` bytes.
     ///   - signature: The serialized signature over `transactionData`.
     /// - Returns: The executed transaction's digest and raw BCS-encoded
-    ///   `TransactionEffects`.
-    /// - Throws: ``BroadcastError``.
+    ///   `TransactionEffects`, never empty.
+    /// - Throws: ``BroadcastError``. The outcome is also unknown if the reply names another transaction or none, or
+    ///   has no effects.
     public func executeTransactionWithEffects(
         transactionData: Data, signature: Data
     ) async throws(BroadcastError) -> (digest: String, effects: Data) {
@@ -376,7 +377,11 @@ public struct SuiGRPCClient: Sendable {
             transactionData: transactionData,
             signature: signature,
             paths: ["digest", "transaction.effects.bcs"]
-        )
+        ) { transaction in
+            guard !transaction.effects.bcs.value.isEmpty else {
+                throw BlockchainClientError.invalidResponse(reason: "The reply has no transaction effects.")
+            }
+        }
 
         return (digest: transaction.digest, effects: transaction.effects.bcs.value)
     }
@@ -386,10 +391,12 @@ public struct SuiGRPCClient: Sendable {
         Base58.encode(SuiProgrammableTransaction.digest(ofTransactionData: transactionData))
     }
 
+    /// - Parameter validate: Throws if the reply about the right transaction can't be used. It was still sent.
     private func execute(
         transactionData: Data,
         signature: Data,
-        paths: [String]
+        paths: [String],
+        validate: (Sui_Rpc_V2_ExecutedTransaction) throws -> Void = { _ in }
     ) async throws(BroadcastError) -> Sui_Rpc_V2_ExecutedTransaction {
         let request = Sui_Rpc_V2_ExecuteTransactionRequest.with {
             $0.transaction = Sui_Rpc_V2_Transaction.with {
@@ -410,7 +417,8 @@ public struct SuiGRPCClient: Sendable {
         }
 
         var transaction = Sui_Rpc_V2_ExecutedTransaction()
-        let submission = Submission(identifier: Self.identifier(of: transactionData), translate: Self.remapped)
+        let digest = Self.identifier(of: transactionData)
+        let submission = Submission(identifier: digest, translate: Self.remapped)
 
         _ = try await submission.run { log in
             transaction = try await rpc(replay: .never, log: log) {
@@ -420,6 +428,12 @@ public struct SuiGRPCClient: Sendable {
                 )
             }.transaction
 
+            // Base58 is case-sensitive.
+            guard transaction.digest == digest else {
+                throw BlockchainClientError.invalidResponse(reason: "The reply doesn't confirm the transaction.")
+            }
+
+            try validate(transaction)
             return .accepted
         }
 
