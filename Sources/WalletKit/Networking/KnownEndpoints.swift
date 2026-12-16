@@ -14,11 +14,16 @@ import RequestPool
 /// go out freely until the server refuses one.
 ///
 /// A scope keeps the first policy it is used with, so everything that names the same scope must set the same one.
-enum KnownEndpoints {
+/// That includes the app using WalletKit: it gets the scope of its own requests from ``restScope(of:)``.
+public enum KnownEndpoints {
     /// Origins with a confirmed rate, kept below it.
     private static let confirmedRates: [String: Double] = [
         "https://api.trongrid.io": 5,
+        "https://arbitrum-sepolia.blockscout.com": 2,
+        "https://arbitrum.blockscout.com": 2,
         "https://blockstream.info": 1,
+        "https://eth-sepolia.blockscout.com": 2,
+        "https://eth.blockscout.com": 2,
         "https://nile.trongrid.io": 5
     ]
 
@@ -132,8 +137,14 @@ enum KnownEndpoints {
         confirmedRates[origin].map { .known(perSecond: $0, burst: 1, oversize: .split) }
     }
 
+    /// The rate scope of plain HTTP requests to the server at `url`, whatever they are for.
+    ///
     /// Where the rate isn't confirmed, not the scope of JSON-RPC calls to the same origin: they come in batches,
     /// which need a larger burst than single requests should get.
+    public static func restScope(of url: URL) -> RateScope {
+        restScope(of: RequestEndpoint.origin(of: url))
+    }
+
     private static func restScope(of origin: String) -> RateScope {
         confirmedRate(of: origin).map { RateScope(ScopeId(origin), $0) }
             ?? RateScope(ScopeId(origin + " REST"), .adaptive())

@@ -95,13 +95,15 @@ struct KnownEndpointsTests {
 
     /// A scope keeps the first policy it is used with. A gateway may serve both kinds of requests.
     @Test(arguments: [
-        "https://api.trongrid.io/jsonrpc", "https://example.com/rpc", "https://rpc.hyperliquid.xyz/evm"
+        "https://api.trongrid.io/jsonrpc", "https://eth.blockscout.com/api/eth-rpc", "https://example.com/rpc",
+        "https://rpc.hyperliquid.xyz/evm"
     ])
     func restAndJSONRPCShareAScopeOnlyWithTheSamePolicy(string: String) throws {
         let url = try #require(URL(string: string))
         let (rest, rpc) = (KnownEndpoints.rest(url).rateScope, KnownEndpoints.jsonRPC(url).rateScope)
 
         #expect(rest.id != rpc.id || rest.policy == rpc.policy)
+        #expect(KnownEndpoints.restScope(of: url) == rest)
     }
 
     @Test func confirmedRatesApplyToEveryKindOfRequest() throws {
