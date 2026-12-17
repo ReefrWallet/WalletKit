@@ -77,7 +77,10 @@ extension BitcoinClient: BlockchainClientProtocol {
     /// (the unsigned PSBT) is unused — matching Ethereum's convention of
     /// putting the complete signed payload in `signature`.
     public func broadcast(transaction: Data, signature: Data) async throws(BroadcastError) -> String {
-        let identifier = try preparingBroadcast { try identifier(transaction: transaction, signature: signature) }
+        // Xcode 26 takes a bare `identifier` here for the constant being declared.
+        let identifier = try preparingBroadcast {
+            try self.identifier(transaction: transaction, signature: signature)
+        }
 
         return try await Submission(identifier: identifier).run { log in
             try await backend.submit(rawTransaction: signature, identifier: identifier, log: log)
