@@ -1,5 +1,5 @@
 {
-  "originHash" : "4debc4de7c6f2130eb3a68397e9462bab3d643ce3e1b03a6f2594df45ef5351a",
+  "originHash" : "f39e14758625c3b925db578033226ba0d7f33d33038282a77be6e69cc43bc7ed",
   "pins" : [
     {
       "identity" : "bigint",
@@ -35,6 +35,15 @@
       "state" : {
         "revision" : "176c5a434fd76f6f479848d1a8f7d44967534168",
         "version" : "2.4.1"
+      }
+    },
+    {
+      "identity" : "requestpool",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/ReefrWallet/RequestPool",
+      "state" : {
+        "revision" : "ef279170c8362f73a2cb16592bd3187750361e4d",
+        "version" : "0.1.0"
       }
     },
     {
