@@ -1,4 +1,5 @@
 import Foundation
+import RequestPool
 import Testing
 @testable import WalletKit
 import WalletKitRust
@@ -276,7 +277,7 @@ private struct HistoryBitcoinBackend: BitcoinBackend {
         1
     }
 
-    func broadcast(rawTransaction: Data) async throws -> String {
+    func submit(rawTransaction: Data, identifier: String, log: AttemptLog) async throws -> Submission.Verdict {
         throw WalletKitError.unsupportedFeature
     }
 

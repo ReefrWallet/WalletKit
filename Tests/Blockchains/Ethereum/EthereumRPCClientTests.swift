@@ -1,5 +1,6 @@
 import BigInt
 import Foundation
+import RequestPoolTestServer
 import Testing
 @testable import WalletKit
 
@@ -225,7 +226,7 @@ struct EthereumRPCClientTests {
 
         let signedTransaction = Data([0x01, 0x02, 0x03])
         let result = try await makeClient(stub).broadcast(signedTransaction)
-        #expect(result == txHash)
+        #expect(result == EthereumABI.keccak256(signedTransaction).hexEncoded)
 
         let envelope = try capturedEnvelope(stub)
         #expect(envelope["method"] as? String == "eth_sendRawTransaction")
@@ -236,12 +237,14 @@ struct EthereumRPCClientTests {
         let body = #"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"nonce too low"}}"#
         let client = makeClient(StubURLProtocol.makeSession(response: .success(body: Data(body.utf8))))
 
-        do {
-            _ = try await client.broadcast(Data([0x01]))
-            Issue.record("expected broadcast(_:) to throw")
-        } catch let error as BlockchainClientError {
-            #expect(error == .rpcError(code: -32000, message: "nonce too low"))
+        let error = await #expect(throws: BroadcastError.self) { try await client.broadcast(Data([0x01])) }
+
+        guard case let .rejected(reason)? = error else {
+            Issue.record("expected .rejected, got \(String(describing: error))")
+            return
         }
+
+        #expect(reason as? BlockchainClientError == .rpcError(code: -32000, message: "nonce too low"))
     }
 
     @Test func broadcastRecoversTheHashLocallyWhenTheNodeReportsAlreadyKnown() async throws {
@@ -284,6 +287,119 @@ struct EthereumRPCClientTests {
 
         #expect(allowances.isEmpty)
         #expect(stub.capturedBody == nil)
+    }
+
+    // MARK: - Multicall fallbacks
+
+    /// Reads that fall back to a JSON-RPC batch when Multicall3 fails.
+    private static let multicallReads: [@Sendable (EthereumRPCClient) async throws -> Void] = [
+        { _ = try await $0.erc20Balances(tokens: [someAddress, someOtherAddress], owner: someAddress) },
+        { _ = try await $0.batchedCalls([(someAddress, Data()), (someOtherAddress, Data())], chunkSize: 10) }
+    ]
+
+    /// Runs read `index` and returns its error and the size of each request.
+    private func multicallRead(
+        _ index: Int,
+        replying reply: @escaping @Sendable (TestRequest) -> TestReply,
+        cancelling: Bool = false
+    ) async throws -> (error: (any Error)?, calls: [String]) {
+        let requests = CallLog()
+
+        return try await withServer(handler: { request in
+            requests.record("\(request.rpcCallCount)")
+            return reply(request)
+        }, body: { fixture in
+            let task = Task {
+                try await fixture.run { try await Self.multicallReads[index](EthereumRPCClient(endpoint: fixture.url)) }
+            }
+
+            while cancelling, requests.calls.isEmpty {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+
+            if cancelling {
+                task.cancel()
+            }
+
+            do {
+                try await task.value
+                return (nil, requests.calls)
+            } catch {
+                return (error, requests.calls)
+            }
+        })
+    }
+
+    @Test(arguments: [0, 1])
+    func aFailedMulticallFallsBackToABatch(read: Int) async throws {
+        let outcome = try await multicallRead(read, replying: { request in
+            request.rpcCallCount == 1
+                ? .rpcError(code: 3, message: "execution reverted", to: request)
+                : .rpcResult(#""0x""#, to: request)
+        })
+
+        #expect(outcome.error == nil)
+        #expect(outcome.calls == ["1", "2"])
+    }
+
+    @Test(arguments: [0, 1])
+    func aMulticallRefusedForQuotaIsNotFollowedByABatch(read: Int) async throws {
+        let outcome = try await multicallRead(read, replying: { _ in .throttled() })
+
+        #expect(outcome.error?.isQuotaExceeded == true)
+        // The Multicall itself is retried.
+        #expect(outcome.calls == ["1", "1", "1", "1"])
+    }
+
+    /// Fails the Multicall, then answers the batch with one balance of 7 and `error`.
+    private static func partialBatch(error: String) -> @Sendable (TestRequest) -> TestReply {
+        { request in
+            guard
+                request.rpcCallCount > 1,
+                let calls = try? JSONSerialization.jsonObject(with: request.body) as? [[String: Any]]
+            else {
+                return .rpcError(code: 3, message: "execution reverted", to: request)
+            }
+
+            let ids = calls.map { "\($0["id"] ?? "null")" }
+            return TestReply(body: """
+            [{"jsonrpc":"2.0","id":\(ids[0]),"result":"0x7"},{"jsonrpc":"2.0","id":\(ids[1]),"error":\(error)}]
+            """)
+        }
+    }
+
+    /// Without the refused token the result would look complete.
+    @Test(arguments: [0, 1])
+    func aQuotaRefusalOfOneBatchItemIsReported(read: Int) async throws {
+        let reply = Self.partialBatch(error: #"{"code":-32005,"message":"rate limit exceeded"}"#)
+        let outcome = try await multicallRead(read, replying: reply)
+
+        #expect(outcome.error?.isQuotaExceeded == true)
+    }
+
+    @Test func aTokenWhoseBalanceCallFailsIsLeftOut() async throws {
+        let reply = Self.partialBatch(error: #"{"code":3,"message":"execution reverted"}"#)
+
+        let balances = try await withServer(handler: reply, body: { fixture in
+            try await fixture.run {
+                try await EthereumRPCClient(endpoint: fixture.url)
+                    .erc20Balances(tokens: [someAddress, someOtherAddress], owner: someAddress)
+            }
+        })
+
+        #expect(balances == [someAddress.string: 7])
+    }
+
+    @Test(arguments: [0, 1])
+    func aCancelledMulticallIsNotFollowedByABatch(read: Int) async throws {
+        let outcome = try await multicallRead(
+            read,
+            replying: { TestReply.rpcResult(#""0x""#, to: $0).delayed(by: .seconds(30)) },
+            cancelling: true
+        )
+
+        #expect(outcome.error is CancellationError)
+        #expect(outcome.calls == ["1"])
     }
 
     // MARK: - erc20TokenInfos

@@ -168,11 +168,12 @@ struct CardanoDappTests {
     @Test func submitPostsTheRawTransactionAndReturnsItsBodyHash() async throws {
         let (transaction, unsigned) = try await signedTransfer()
         let expected = try unsigned.transactionBodyHash().map { String(format: "%02x", $0) }.joined()
-        let stub = StubURLProtocol.makeSession(response: json("ignored-by-the-client"))
+        let stub = StubURLProtocol.makeSession(response: json("\"\(expected)\""))
 
         let result = try await client(stub).submit(rawTransaction: transaction)
 
         #expect(result == expected)
+        #expect(try client(stub).identifier(transaction: Data(), signature: transaction) == expected)
         #expect(stub.capturedRequest?.url?.path == "/api/v0/tx/submit")
         #expect(stub.capturedRequest?.value(forHTTPHeaderField: "Content-Type") == "application/cbor")
         #expect(stub.capturedBody == transaction)
@@ -194,12 +195,24 @@ struct CardanoDappTests {
             response: .success(statusCode: 400, body: Data("BadInputsUTxO".utf8))
         )
 
-        await #expect(throws: WalletKitError.self) {
+        let empty = await #expect(throws: BroadcastError.self) {
             try await client(refused).submit(rawTransaction: Data())
         }
 
-        await #expect(throws: WalletKitError.self) {
+        guard case .notSent(WalletKitError.signingFailed)? = empty else {
+            Issue.record("expected .notSent, got \(String(describing: empty))")
+            return
+        }
+
+        #expect(refused.capturedRequest == nil)
+
+        let error = await #expect(throws: BroadcastError.self) {
             try await client(refused).submit(rawTransaction: transaction)
+        }
+
+        guard case .rejected(WalletKitError.internalError)? = error else {
+            Issue.record("expected .rejected, got \(String(describing: error))")
+            return
         }
     }
 

@@ -8,6 +8,7 @@
 
 import BigInt
 import Foundation
+import RequestPool
 
 /// A client for an Ethereum JSON-RPC node — native-token balance,
 /// arbitrary read-only contract calls, and broadcasting an already-signed
@@ -29,9 +30,9 @@ public struct EthereumRPCClient: Sendable {
     ///   - endpoint: The node's JSON-RPC HTTPS endpoint.
     ///   - chainId: The EVM chain ID this endpoint is expected to serve.
     ///     Defaults to `1` (Ethereum mainnet).
-    ///   - session: The `URLSession` to issue requests on. Defaults to
-    ///     `.shared`.
-    public init(endpoint: URL, chainId: UInt64 = 1, session: URLSession = .shared) {
+    ///   - session: The `URLSession` to issue requests on. Defaults to the
+    ///     shared request pool's.
+    public init(endpoint: URL, chainId: UInt64 = 1, session: URLSession? = nil) {
         self.chainId = chainId
         rpc = JSONRPCClient(endpoint: endpoint, session: session)
     }
@@ -41,20 +42,26 @@ public struct EthereumRPCClient: Sendable {
     /// - Parameter signedTransaction: The RLP-encoded signed transaction,
     ///   e.g. from ``EthereumPKeySigner/sign(transaction:)``.
     /// - Returns: The transaction hash.
-    /// - Throws: ``BlockchainClientError`` on a transport, RPC, or
-    ///   decoding failure.
-    public func broadcast(_ signedTransaction: Data) async throws -> String {
-        do {
-            return try await rpc.call(method: "eth_sendRawTransaction", params: [signedTransaction.hexEncoded])
-        } catch let BlockchainClientError.rpcError(_, message)
-            where message.localizedCaseInsensitiveContains("already known") {
-            // A 429/503 retry can land on this after the first attempt
-            // actually succeeded server-side. The transaction hash is
-            // deterministic from the signed bytes regardless of what the
-            // node's response says, so recover it locally instead of
-            // surfacing a false failure.
-            return EthereumABI.keccak256(signedTransaction).hexEncoded
+    /// - Throws: ``BroadcastError``.
+    public func broadcast(_ signedTransaction: Data) async throws(BroadcastError) -> String {
+        try await Submission(identifier: Self.identifier(of: signedTransaction)).run { log in
+            do {
+                try await rpc.submit(
+                    method: "eth_sendRawTransaction",
+                    params: [signedTransaction.hexEncoded],
+                    log: log
+                )
+            } catch let error as JSONRPCError where error.message.localizedCaseInsensitiveContains("already known") {
+                // An earlier attempt landed.
+            }
+
+            return .accepted
         }
+    }
+
+    /// The hash of an RLP-encoded signed transaction.
+    static func identifier(of signedTransaction: Data) -> String {
+        EthereumABI.keccak256(signedTransaction).hexEncoded
     }
 
     /// Executes a read-only contract call against `address` — the

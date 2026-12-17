@@ -89,7 +89,7 @@ extension SuiGRPCClient {
                     }
                 }
 
-                let response = try await rpc(.read) {
+                let response = try await rpc {
                     try await client.listDynamicFields(
                         request: ClientRequest(message: page),
                         options: self.callOptions
@@ -106,7 +106,7 @@ extension SuiGRPCClient {
                         continue
                     }
 
-                    let inner = try await rpc(.read) {
+                    let inner = try await rpc {
                         try await client.listDynamicFields(
                             request: ClientRequest(message: Sui_Rpc_V2_ListDynamicFieldsRequest.with {
                                 $0.parent = versionedId

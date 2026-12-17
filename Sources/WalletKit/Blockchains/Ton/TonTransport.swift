@@ -5,128 +5,71 @@
 //  Copyright © 2026 Reefr Wallet. All rights reserved.
 //
 
-import Alamofire
 import Foundation
-import Moya
+import RequestPool
 
 /// The HTTP layer under ``TonClient``; replaceable in tests.
 protocol TonTransport: Sendable {
     func get(_ url: URL) async throws -> Data
     func post(_ url: URL, body: Data) async throws -> Data
     /// A POST that must not be replayed after an ambiguous failure: only a rate-limit refusal (429, the request
-    /// was not processed) is retried; a 503 is left to the caller's reconciliation.
-    func submit(_ url: URL, body: Data) async throws -> Data
+    /// was not processed) is retried; a 503 is left to the caller's reconciliation. For ``Submission``, so
+    /// RequestPool's errors aren't translated.
+    func submit(_ url: URL, body: Data, log: AttemptLog) async throws -> Data
 }
 
-extension TonTransport {
-    func submit(_ url: URL, body: Data) async throws -> Data {
-        try await post(url, body: body)
-    }
-}
-
-/// toncenter over `URLSession`, through the shared rate gate.
+/// toncenter, through the shared request pool.
 struct TonCenterTransport: TonTransport {
     static let callTimeout: TimeInterval = 10
 
     let apiKey: String?
-    let session: URLSession
+    let session: URLSession?
 
     func get(_ url: URL) async throws -> Data {
-        try await request(.get(url: url, headers: headers))
+        try await read(url)
     }
 
     func post(_ url: URL, body: Data) async throws -> Data {
-        try await request(.post(url: url, headers: headers, body: body))
+        try await read(url, body: body)
     }
 
-    func submit(_ url: URL, body: Data) async throws -> Data {
-        try await request(.post(url: url, headers: headers, body: body), retriedStatuses: [429])
+    func submit(_ url: URL, body: Data, log: AttemptLog) async throws -> Data {
+        try await send(url, body: body, replay: .throttledOnly, log: log)
     }
 
-    private var headers: [String: String] {
-        var headers = ["Accept": "application/json", "Content-Type": "application/json"]
-
-        if let apiKey {
-            headers["X-API-Key"] = apiKey
-        }
-
-        return headers
-    }
-
-    private func request(_ target: TonCenterAPI, retriedStatuses: Set<Int> = [429, 503]) async throws -> Data {
-        let configuration = session.configuration
-        configuration.timeoutIntervalForRequest = Self.callTimeout
-        let url = target.baseURL
-        var components = URLComponents()
-        components.scheme = url.scheme
-        components.host = url.host
-        components.port = url.port
-        let provider: MoyaProvider<TonCenterAPI> = RateGateRegistry.shared.makeProvider(
-            origin: components.string ?? url.absoluteString,
-            provider: .toncenter,
-            configuration: configuration,
-            retriedStatuses: retriedStatuses
-        )
-
+    private func read(_ url: URL, body: Data? = nil) async throws -> Data {
         do {
-            return try await provider.requestData(target)
-        } catch let error as MoyaError {
-            throw Self.map(error)
+            return try await send(url, body: body, replay: .reads)
+        } catch {
+            throw TonClient.translated(error)
         }
     }
 
-    private static func map(_ error: MoyaError) -> any Swift.Error {
-        let response: Moya.Response? = switch error {
-        case let .statusCode(response): response
-        case let .underlying(_, response): response
-        default: nil
-        }
+    private func send(_ url: URL, body: Data?, replay: ReplayPolicy, log: AttemptLog? = nil) async throws -> Data {
+        var request = URLRequest(url: url, timeoutInterval: Self.callTimeout)
+        request.httpBody = body
+        request.httpMethod = body == nil ? "GET" : "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(apiKey, forHTTPHeaderField: "X-API-Key")
 
-        guard let response else {
-            return BlockchainClientError.transportError(reason: error.localizedDescription)
-        }
-
-        let message = String(data: response.data, encoding: .utf8) ?? ""
-
-        if response.statusCode == 429 {
-            return BlockchainClientError.quotaExceeded(code: 429, message: message, retryAfter: nil)
-        }
-
-        return BlockchainClientError.rpcError(code: response.statusCode, message: message)
+        return try await RequestChannel.ambient.send(
+            request,
+            to: KnownEndpoints.toncenter(url, key: apiKey),
+            replay: replay,
+            session: session,
+            log: log
+        ).data
     }
 }
 
-enum TonCenterAPI: TargetType {
-    case get(url: URL, headers: [String: String])
-    case post(url: URL, headers: [String: String], body: Data)
-
-    var baseURL: URL {
-        switch self {
-        case let .get(url, _), let .post(url, _, _): url
+extension TonClient {
+    /// Reports any refused HTTP request as an `rpcError` with its status.
+    static func translated(_ error: any Error) -> any Error {
+        guard case let TransportError.status(reply) = error else {
+            return BlockchainClientError.translated(error)
         }
+
+        return BlockchainClientError.rpcError(code: reply.status, message: reply.excerpt)
     }
-
-    var path: String { "" }
-
-    var method: Moya.Method {
-        switch self {
-        case .get: .get
-        case .post: .post
-        }
-    }
-
-    var headers: [String: String]? {
-        switch self {
-        case let .get(_, headers), let .post(_, headers, _): headers
-        }
-    }
-
-    var task: Moya.Task {
-        switch self {
-        case .get: .requestPlain
-        case let .post(_, _, body): .requestData(body)
-        }
-    }
-
-    var validationType: ValidationType { .successCodes }
 }

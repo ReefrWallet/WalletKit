@@ -96,7 +96,7 @@ public enum SuiSubmissionResolution: Sendable, Equatable {
 /// What to do with a persisted submission after a failed broadcast.
 public enum SuiBroadcastDecision: Sendable, Equatable {
     case keepPending
-    /// Only for a rejection that depends on no chain state at all.
+    /// Only if nothing was sent, or for a rejection that depends on no chain state at all.
     case release
 }
 
@@ -104,14 +104,26 @@ public enum SuiBroadcastPolicy {
     private static let invalidArgumentStatus = 3
     private static let statelessMarkers = ["malformed", "deserializ", "invalid transaction data"]
 
-    /// Only a stateless rejection of the original send, in the process that made it, releases the
-    /// submission. Everything else, above all any state-dependent rejection and any rebroadcast of a
+    /// Only an original send that never left this process, or was rejected regardless of chain state, releases
+    /// the submission. Everything else, above all any state-dependent rejection and any rebroadcast of a
     /// persisted submission, keeps it pending: the app may have quit after the node received the first
     /// send, so a retry's "already spent" says nothing about what happened to that send.
     public static func decision(for error: Error, isOriginalSendInThisProcess: Bool) -> SuiBroadcastDecision {
+        guard isOriginalSendInThisProcess else {
+            return .keepPending
+        }
+
+        let rejection: any Error
+
+        switch error {
+        case BroadcastError.notSent: return .release
+        case BroadcastError.outcomeUnknown: return .keepPending
+        case let BroadcastError.rejected(error): rejection = error
+        default: rejection = error
+        }
+
         guard
-            isOriginalSendInThisProcess,
-            case let BlockchainClientError.rpcError(code, message) = error,
+            case let BlockchainClientError.rpcError(code, message) = rejection,
             code == invalidArgumentStatus
         else {
             return .keepPending

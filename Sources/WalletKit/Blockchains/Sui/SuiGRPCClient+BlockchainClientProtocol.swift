@@ -62,7 +62,12 @@ extension SuiGRPCClient: BlockchainClientProtocol {
     /// `transaction` is the unsigned BCS-encoded `TransactionData` and
     /// `signature` is the serialized Sui signature returned by
     /// ``SuiPKeySigner/sign(transaction:)``.
-    public func broadcast(transaction: Data, signature: Data) async throws -> String {
-        try await broadcast(transactionData: transaction, signature: signature)
+    public func broadcast(transaction: Data, signature: Data) async throws(BroadcastError) -> String {
+        _ = try await broadcast(transactionData: transaction, signature: signature)
+        return Self.identifier(of: transaction)
+    }
+
+    public func identifier(transaction: Data, signature: Data) throws -> String {
+        Self.identifier(of: transaction)
     }
 }

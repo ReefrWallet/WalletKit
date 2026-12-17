@@ -104,6 +104,9 @@ public extension EthereumRPCClient {
 
     /// Reads multiple ERC-20 balances using one Multicall3 `eth_call`, falling
     /// back to a JSON-RPC batch when the aggregate contract is unavailable.
+    ///
+    /// A token without a readable balance is left out. A quota refusal of any
+    /// token throws, since a result without it would look complete.
     func erc20Balances(
         tokens: [EthereumAddress],
         owner: EthereumAddress
@@ -143,20 +146,14 @@ public extension EthereumRPCClient {
 
                 result[tokens[item.offset].string] = EthereumABI.decodeUInt256(word)
             }
+        } catch where error.rulesOutFallback {
+            throw error
         } catch {
-            let params = tokens.map { token in
-                EthCallParams(
-                    to: token.string,
-                    data: EthereumABI.encodeCall(
-                        selector: EthereumABI.selector("balanceOf(address)"),
-                        parameters: [.address(owner)]
-                    ).hexEncoded
-                )
-            }
+            let params = zip(tokens, callData).map { EthCallParams(to: $0.string, data: $1.hexEncoded) }
+            let fallback: [Result<String, any Error>] = try await rpc.callBatch(method: "eth_call", params: params)
 
-            let fallback: [String?] = try await rpc.callBatch(method: "eth_call", params: params)
-            return fallback.enumerated().reduce(into: [:]) { result, item in
-                guard let value = item.element else {
+            return try fallback.enumerated().reduce(into: [:]) { result, item in
+                guard let value = try item.element.answer() else {
                     return
                 }
 
@@ -235,11 +232,13 @@ extension EthereumRPCClient {
                 }
 
                 result += aggregate.map { $0.success ? $0.returnData : nil }
+            } catch where error.rulesOutFallback {
+                throw error
             } catch {
                 let params = chunk.map { EthCallParams(to: $0.target.string, data: $0.data.hexEncoded) }
-                let fallback: [String?] = try await rpc.callBatch(method: "eth_call", params: params)
+                let fallback: [Result<String, any Error>] = try await rpc.callBatch(method: "eth_call", params: params)
 
-                result += fallback.map { $0.flatMap { try? Data(hexString: $0) } }
+                result += try fallback.map { try $0.answer().flatMap { try? Data(hexString: $0) } }
             }
         }
 

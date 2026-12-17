@@ -164,7 +164,10 @@ struct TronClientTests {
         #expect((body["parameter"] as? String)?.count == 64)
     }
 
-    @Test func broadcastReturnsTheNodesTxidOnSuccess() async throws {
+    /// SHA-256 of `raw_data_hex` "00".
+    private static let txid = "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d"
+
+    @Test func broadcastReturnsTheTransactionsOwnTxid() async throws {
         let stub = StubURLProtocol.makeSession(
             response: .success(body: Data(#"{"result":true,"txid":"node-txid"}"#.utf8))
         )
@@ -173,7 +176,7 @@ struct TronClientTests {
         let transaction = Data(#"{"raw_data_hex":"00","txID":"unsigned-txid"}"#.utf8)
 
         let result = try await client.broadcast(transaction: transaction, signature: Data(repeating: 0xAB, count: 65))
-        #expect(result == "node-txid")
+        #expect(result == Self.txid)
     }
 
     @Test func broadcastThrowsOnAGenuineRejection() async throws {
@@ -186,22 +189,20 @@ struct TronClientTests {
         let client = TronClient(endpoint: endpoint, session: stub.urlSession)
         let transaction = Data(#"{"raw_data_hex":"00","txID":"unsigned-txid"}"#.utf8)
 
-        do {
-            _ = try await client.broadcast(transaction: transaction, signature: Data(repeating: 0xAB, count: 65))
-            Issue.record("expected broadcast(transaction:signature:) to throw")
-        } catch let error as WalletKitError {
-            guard case .internalError = error else {
-                Issue.record("expected .internalError, got \(error)")
-                return
-            }
+        let error = await #expect(throws: BroadcastError.self) {
+            try await client.broadcast(transaction: transaction, signature: Data(repeating: 0xAB, count: 65))
+        }
+
+        guard case .rejected(WalletKitError.internalError)? = error else {
+            Issue.record("expected .rejected, got \(String(describing: error))")
+            return
         }
     }
 
     /// Covers the ambiguous-retry case: a 429/503 retry can land on
     /// "DUP_TRANSACTION_ERROR" even though the first attempt landed. The
-    /// txID is already known from the unsigned payload (java-tron's own
-    /// identifier for the transaction it already built), so it's recovered
-    /// instead of surfacing a false failure.
+    /// txID is the hash of the raw data that was signed, so it's known
+    /// without a reply.
     @Test func broadcastRecoversTheKnownTxidOnADuplicateRejection() async throws {
         // "64 75 70 6c 69 63 61 74 65" == "duplicate", hex-encoded the way
         // java-tron encodes error messages.
@@ -215,7 +216,7 @@ struct TronClientTests {
         let transaction = Data(#"{"raw_data_hex":"00","txID":"unsigned-txid"}"#.utf8)
 
         let result = try await client.broadcast(transaction: transaction, signature: Data(repeating: 0xAB, count: 65))
-        #expect(result == "unsigned-txid")
+        #expect(result == Self.txid)
     }
 
     @Test func mainnetAndNileUseTronGridEndpoints() {

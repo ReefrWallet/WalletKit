@@ -19,7 +19,7 @@ import Synchronization
 final class BitcoinBackendSession: Sendable {
     private enum Endpoint: Hashable {
         case electrum(host: String, port: UInt16, useTLS: Bool)
-        case esplora(endpoint: URL, session: ObjectIdentifier)
+        case esplora(endpoint: URL, session: ObjectIdentifier?)
     }
 
     private static let sessions = Mutex<[Endpoint: BitcoinBackendSession]>([:])
@@ -42,8 +42,8 @@ final class BitcoinBackendSession: Sendable {
 
     /// The shared session for the Esplora API at `endpoint`, reached via
     /// `session`.
-    static func esplora(endpoint: URL, session: URLSession) -> BitcoinBackendSession {
-        shared(for: .esplora(endpoint: endpoint, session: ObjectIdentifier(session))) {
+    static func esplora(endpoint: URL, session: URLSession?) -> BitcoinBackendSession {
+        shared(for: .esplora(endpoint: endpoint, session: session.map(ObjectIdentifier.init))) {
             EsploraBackend(endpoint: endpoint, session: session)
         }
     }

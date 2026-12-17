@@ -54,6 +54,7 @@ public enum SuiTransactionStatus: Sendable, Equatable {
 
 /// The node operations staking needs.
 public protocol SuiStakingChain: Sendable {
+    /// Throws ``BroadcastError``.
     func broadcast(transactionData: Data, signature: Data) async throws -> String
     /// The transaction that consumed exactly `reference` (its id, version and digest) if it can be proven
     /// from finalized effects, otherwise `nil`.
@@ -75,7 +76,7 @@ extension SuiGRPCClient: SuiStakingChain {
 
     public func serviceInfo() async throws -> SuiServiceInfo {
         try await withLedgerServiceClient { ledger in
-            let response = try await rpc(.read) {
+            let response = try await rpc {
                 try await ledger.getServiceInfo(
                     request: ClientRequest(message: Sui_Rpc_V2_GetServiceInfoRequest()),
                     options: self.callOptions
@@ -108,7 +109,7 @@ extension SuiGRPCClient: SuiStakingChain {
                 }
             }
 
-            let response = try await rpc(.read) {
+            let response = try await rpc {
                 try await client.simulateTransaction(
                     request: ClientRequest(message: request),
                     options: self.callOptions
@@ -172,7 +173,7 @@ extension SuiGRPCClient: SuiStakingChain {
                 $0.readMask = Google_Protobuf_FieldMask.with { $0.paths = paths }
             }
 
-            return try await rpc(.read) {
+            return try await rpc {
                 try await ledger.getTransaction(
                     request: ClientRequest(message: request),
                     options: self.callOptions
@@ -253,7 +254,7 @@ extension SuiGRPCClient: SuiStakingChain {
                 }
             }
 
-            return try await rpc(.read) {
+            return try await rpc {
                 try await client.getObject(
                     request: ClientRequest(message: request),
                     options: self.callOptions

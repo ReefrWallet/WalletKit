@@ -59,7 +59,11 @@ extension EthereumRPCClient: BlockchainClientProtocol {
     ///
     /// For Ethereum the signed envelope is self-contained — `transaction`
     /// (the unsigned bytes) is unused. Pass the signed bytes as `signature`.
-    public func broadcast(transaction: Data, signature: Data) async throws -> String {
+    public func broadcast(transaction: Data, signature: Data) async throws(BroadcastError) -> String {
         try await broadcast(signature)
+    }
+
+    public func identifier(transaction: Data, signature: Data) throws -> String {
+        Self.identifier(of: signature)
     }
 }

@@ -4,6 +4,7 @@
 // pipeline without a real network call.
 
 import Foundation
+import RequestPool
 import Testing
 @testable import WalletKit
 
@@ -72,7 +73,10 @@ struct JSONRPCClientTests {
             let _: String = try await client.call(method: "eth_call", params: [String]())
             Issue.record("expected call(method:params:) to throw")
         } catch let error as BlockchainClientError {
-            #expect(error == .invalidResponse(reason: "response had neither result nor error"))
+            guard case .invalidResponse = error else {
+                Issue.record("expected .invalidResponse, got \(error)")
+                return
+            }
         }
     }
 
@@ -122,67 +126,62 @@ struct JSONRPCClientTests {
 
     // MARK: - Quota feedback
 
-    /// A client on its own origin, so a quota signal can't slow other tests' shared gate.
-    private func isolatedClient(replying body: String) -> (client: JSONRPCClient, origin: String) {
-        let stub = StubURLProtocol.makeSession(response: .success(body: Data(body.utf8)))
-        let origin = "https://quota-\(UUID().uuidString.lowercased()).example.com"
-        return (JSONRPCClient(endpoint: URL(string: "\(origin)/rpc")!, session: stub.urlSession), origin)
-    }
-
-    private func gate(_ origin: String) -> RateGate<ContinuousClock> {
-        RateGateRegistry.shared.gate(for: origin, provider: .jsonRPC)
-    }
-
-    @Test func aMetadataOnlyQuotaReplyIsQuotaExceededAndSlowsTheGate() async throws {
-        let data = #"{"backoff_seconds":2,"allowed_rps":5}"#
-        let (client, origin) = isolatedClient(
-            replying: #"{"id":1,"error":{"code":-32005,"message":"limit","data":\#(data)}}"#
-        )
-
-        do {
-            let _: String = try await client.call(method: "eth_call", params: [String]())
-            Issue.record("expected a throw")
-        } catch let error as BlockchainClientError {
-            #expect(error == .quotaExceeded(code: -32005, message: "limit", retryAfter: .seconds(2)))
-            #expect(error.isQuotaExceeded)
-        }
-
-        #expect(await gate(origin).mode == .paced)
+    /// Runs `body` against its own origin and pool, so a refusal slows nothing else.
+    private func isolated<Value>(
+        replying reply: String,
+        body: (JSONRPCClient) async throws -> Value
+    ) async throws -> (value: Value, status: RequestStatus) {
+        let stub = StubURLProtocol.makeSession(response: .success(body: Data(reply.utf8)))
+        let client = JSONRPCClient(endpoint: endpoint, session: stub.urlSession)
+        let channel = RequestPool(storage: .none).channel("test")
+        let value = try await channel.run("test", priority: .standard) { try await body(client) }
+        return (value, channel.status)
     }
 
     @Test func anEthGetLogsResultCapIsNotQuota() async throws {
         let message = "query returned more than 10000 results"
-        let body = #"{"id":1,"error":{"code":-32005,"message":"\#(message)"}}"#
-        let (client, origin) = isolatedClient(replying: body)
+        let reply = #"{"id":1,"error":{"code":-32005,"message":"\#(message)"}}"#
 
-        do {
-            let _: String = try await client.call(method: "eth_getLogs", params: [String]())
-            Issue.record("expected a throw")
-        } catch let error as BlockchainClientError {
-            #expect(error == .rpcError(code: -32005, message: message))
+        let (error, status) = try await isolated(replying: reply) { client in
+            await #expect(throws: BlockchainClientError.self) {
+                let _: String = try await client.call(method: "eth_getLogs", params: [String]())
+            }
         }
 
-        #expect(await gate(origin).mode == .unpaced)
+        #expect(error == .rpcError(code: -32005, message: message))
+        #expect(status.limits.isEmpty)
     }
 
-    @Test func aBatchWithAQuotaErrorKeepsItsPartialResultsAndSlowsTheGate() async throws {
-        let (client, origin) = isolatedClient(
-            replying: #"[{"id":1,"result":"0x1"},{"id":2,"error":{"code":429,"message":"too many requests"}}]"#
-        )
+    @Test func aBatchWithAQuotaErrorKeepsItsOtherResultsAndSlowsTheNode() async throws {
+        let reply = #"[{"id":1,"result":"0x1"},{"id":2,"error":{"code":429,"message":"too many requests"}}]"#
 
-        let results: [String?] = try await client.callBatch(method: "eth_call", params: ["a", "b"])
+        let (results, status) = try await isolated(replying: reply) { client in
+            let results: [Result<String, any Error>] = try await client.callBatch(
+                method: "eth_call",
+                params: ["a", "b"]
+            )
 
-        #expect(results == ["0x1", nil])
-        #expect(await gate(origin).mode == .paced)
+            return results
+        }
+
+        #expect(try results[0].answer() == "0x1")
+        #expect(throws: BlockchainClientError.self) { try results[1].answer() }
+        #expect(results[1].value == nil)
+        #expect(!status.limits.isEmpty)
     }
 
-    @Test func aHealthyBatchRecordsOneSuccessAndAnAllErrorBatchNone() async throws {
-        let (client, origin) = isolatedClient(replying: #"[{"id":1,"result":"0x1"},{"id":2,"result":"0x2"}]"#)
-        let _: [String?] = try await client.callBatch(method: "eth_call", params: ["a", "b"])
-        #expect(await gate(origin).recordedSuccesses == 1)
+    @Test func aBatchItemTheNodeRejectedHasNoAnswer() async throws {
+        let reply = #"[{"id":1,"error":{"code":3,"message":"execution reverted"}},{"id":2,"result":7}]"#
 
-        let (other, otherOrigin) = isolatedClient(replying: #"[{"id":1,"error":{"code":-32000,"message":"boom"}}]"#)
-        let _: [String?] = try await other.callBatch(method: "eth_call", params: ["a"])
-        #expect(await gate(otherOrigin).recordedSuccesses == 0)
+        let (results, _) = try await isolated(replying: reply) { client in
+            let results: [Result<String, any Error>] = try await client.callBatch(
+                method: "eth_call",
+                params: ["a", "b"]
+            )
+
+            return results
+        }
+
+        #expect(try results.map { try $0.answer() } == [nil, nil])
     }
 }

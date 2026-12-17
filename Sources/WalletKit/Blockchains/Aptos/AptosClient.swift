@@ -5,10 +5,9 @@
 //  Copyright © 2026 Reefr Wallet. All rights reserved.
 //
 
-import Alamofire
 import BigInt
 import Foundation
-import Moya
+import RequestPool
 import WalletKitRust
 
 /// Aptos client over the full-node REST API and the indexer GraphQL API.
@@ -28,9 +27,9 @@ public struct AptosClient: BlockchainClientProtocol, Sendable {
     let endpoint: URL
     let indexerURL: URL?
     let apiKey: String?
-    let session: URLSession
+    let session: URLSession?
 
-    public init(endpoint: URL, indexerURL: URL?, apiKey: String?, session: URLSession = .shared) {
+    public init(endpoint: URL, indexerURL: URL?, apiKey: String?, session: URLSession? = nil) {
         self.endpoint = endpoint
         self.indexerURL = indexerURL
         let trimmedKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -162,7 +161,7 @@ public extension AptosClient {
     /// `owner`'s balance of `assetType`: a coin type or a Fungible Asset
     /// metadata address.
     func balance(of owner: AptosAddress, assetType: String) async throws -> UInt64 {
-        let data = try await requestData(.get(url: url("accounts/\(owner.longString)/balance/\(assetType)"), headers: headers))
+        let data = try await requestData(request(url("accounts/\(owner.longString)/balance/\(assetType)")))
         let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
         guard let value = UInt64(text.trimmingCharacters(in: CharacterSet(charactersIn: "\""))) else {
@@ -179,9 +178,9 @@ public extension AptosClient {
     /// Simulates `rawTransaction` with `authenticator` (see
     /// `AptosSignerFfi.simulationAuthenticator`).
     func simulate(rawTransaction: Data, authenticator: Data) async throws -> AptosSimulation {
-        let data = try await requestData(.post(
-            url: url("transactions/simulate"),
-            headers: headers.merging(["Content-Type": Self.signedTransactionContentType]) { $1 },
+        let data = try await requestData(request(
+            url("transactions/simulate"),
+            contentType: Self.signedTransactionContentType,
             body: rawTransaction + authenticator
         ))
         let results = try JSONDecoder().decode([UserTransactionResponse].self, from: data)
@@ -224,29 +223,68 @@ public extension AptosClient {
                 return status
             }
 
-            // `_Concurrency.` because Moya also defines `Task`.
-            try await _Concurrency.Task.sleep(for: .milliseconds(250))
+            try await Task.sleep(for: .milliseconds(250))
         }
 
         return nil
     }
 
     /// Submits BCS `SignedTransaction` bytes, returning the transaction hash.
-    func submit(signedTransaction: Data) async throws -> String {
-        let hash = Self.transactionHash(of: signedTransaction)
+    ///
+    /// - Throws: ``BroadcastError``.
+    func submit(signedTransaction: Data) async throws(BroadcastError) -> String {
+        let submission = Submission(
+            identifier: Self.transactionHash(of: signedTransaction),
+            translate: Self.translated
+        )
 
         do {
-            let data = try await requestData(.post(
-                url: url("transactions"),
-                headers: headers.merging(["Content-Type": Self.signedTransactionContentType]) { $1 },
-                body: signedTransaction
-            ))
-            let response = try JSONDecoder().decode(PendingTransactionResponse.self, from: data)
-            return response.hash
-        } catch let AptosHTTPError.rejected(_, code?, _) where Self.alreadySubmittedCodes.contains(code) {
-            // A 429/503 retry can land after the first attempt was accepted.
-            return hash
+            return try await submission.run { log in
+                let reply = try await send(
+                    request(
+                        url("transactions"),
+                        contentType: Self.signedTransactionContentType,
+                        body: signedTransaction
+                    ),
+                    replay: .submission,
+                    log: log
+                )
+
+                let accepted = try? JSONDecoder().decode(SubmittedTransactionResponse.self, from: reply)
+                return try .acknowledged(accepted?.hash, as: submission.identifier)
+            }
+        } catch {
+            guard
+                case let AptosHTTPError.rejected(_, code?, _) = error.underlying,
+                Self.usedSequenceNumberCodes.contains(code)
+            else {
+                throw error
+            }
+
+            return try await settleUsedSequenceNumber(identifier: submission.identifier, failure: error)
         }
+    }
+
+    /// Another transaction may have used the sequence number, so only finding this one proves that it was
+    /// accepted. Otherwise `failure` stands: a rejection, or unknown after an attempt that may have landed.
+    private func settleUsedSequenceNumber(
+        identifier: String,
+        failure: BroadcastError
+    ) async throws(BroadcastError) -> String {
+        do {
+            let status = try await RequestChannel.ambient.withPriority(.critical) {
+                try await transaction(byHash: identifier)
+            }
+
+            if let status {
+                try requireMatch(status.hash, identifier)
+                return identifier
+            }
+        } catch {
+            throw .outcomeUnknown(identifier: identifier, reason: error)
+        }
+
+        throw failure
     }
 }
 
@@ -301,8 +339,12 @@ extension AptosClient {
 
     /// Submits `transaction` (BCS `RawTransaction`) with `signature` (BCS
     /// `TransactionAuthenticator` from ``AptosPKeySigner/sign(transaction:)``).
-    public func broadcast(transaction: Data, signature: Data) async throws -> String {
+    public func broadcast(transaction: Data, signature: Data) async throws(BroadcastError) -> String {
         try await submit(signedTransaction: transaction + signature)
+    }
+
+    public func identifier(transaction: Data, signature: Data) throws -> String {
+        Self.transactionHash(of: transaction + signature)
     }
 }
 
@@ -365,11 +407,7 @@ extension AptosClient {
         }
 
         let body = try JSONSerialization.data(withJSONObject: ["query": query, "variables": variables])
-        let data = try await requestData(.post(
-            url: indexerURL,
-            headers: headers.merging(["Content-Type": "application/json"]) { $1 },
-            body: body
-        ))
+        let data = try await requestData(request(indexerURL, contentType: "application/json", body: body))
         let envelope = try JSONDecoder().decode(GraphQLEnvelope<Response>.self, from: data)
 
         if let message = envelope.errors?.first?.message {
@@ -399,7 +437,7 @@ private struct AccountResponse: Decodable {
     }
 }
 
-private struct PendingTransactionResponse: Decodable {
+private struct SubmittedTransactionResponse: Decodable {
     let hash: String
 }
 

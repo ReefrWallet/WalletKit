@@ -79,7 +79,7 @@ extension SuiGRPCClient: NFTListing {
                 }
             }
 
-            let (response, checkpoint, epoch) = try await self.rpc(.read) {
+            let (response, checkpoint, epoch) = try await self.rpc {
                 try await client.listOwnedObjects(
                     request: ClientRequest(message: request),
                     options: self.callOptions

@@ -12,8 +12,9 @@ WalletKit is a Swift toolkit for building non-custodial multi-chain crypto walle
 - **Blockchain clients** — Balance and token metadata queries, history, fee estimation, transaction construction and broadcast. Batch queries and live streams on supported backends.
   Account activity checks for discovering used accounts, batched per request where the backend allows it.
 - **NFTs** — Paged NFT listings with a snapshot position, and NFT transfers, on Aptos, Cardano, EVM chains, Solana, and Sui.
-- **Networking** — Request lanes, per-host rate gates, and retry policies for HTTP providers; `makeProvider` also takes
-  your own request adapters and event monitors.
+- **Networking** — Every request goes through [RequestPool](https://github.com/ReefrWallet/RequestPool), which paces each
+  provider, orders requests by priority and retries after throttling. Broadcasts say whether a failed transaction was
+  rejected, never sent, or may have been accepted.
 - **Hardware wallets** — Trezor discovery, connection, public-key retrieval, batched key and xpub reads and signing over USB on macOS.
 - **Integration testing** — WalletKitTesting helpers for testing against local blockchain nodes on macOS,
   including node lifecycle, test account funding, transaction confirmation, and mock ERC-721 and ERC-1155 contracts.
@@ -67,7 +68,8 @@ When the local XCFramework exists, `Package.swift` uses it instead of the releas
 .package(path: "../WalletKit")
 ```
 
-Set `WALLETKIT_REMOTE_FFI=1` to use the released binary despite a local build.
+Set `WALLETKIT_REMOTE_FFI=1` to use the released binary despite a local build, and `TUIST_REQUESTPOOL_PATH` to build against
+a local checkout of RequestPool.
 
 ## Usage
 

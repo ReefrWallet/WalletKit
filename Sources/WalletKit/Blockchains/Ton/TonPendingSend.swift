@@ -119,21 +119,10 @@ public extension TonClient {
     /// Pages walked at most when proving a request unprocessed; a longer gap stays unresolved.
     static let maxContinuityPages = 20
 
-    /// Whether a failed submission may still have reached the network: a transport or quota failure or a node
-    /// error. Anything else is a definite rejection.
-    static func isAmbiguous(_ error: any Swift.Error) -> Bool {
-        switch error as? BlockchainClientError {
-        // An unreadable answer to a request that may have been accepted proves nothing.
-        case .transportError, .quotaExceeded, .decodingFailed, .invalidResponse, .serverError: true
-        case let .rpcError(code, _)?: code >= 500 || code == 0
-        default: false
-        }
-    }
-
-    /// Submits `pending` for the first time. A definite rejection is thrown; an ambiguous failure is thrown
-    /// too, and the caller keeps the record and calls ``reconcile(_:now:)`` later.
-    func submit(_ pending: TonPendingSend) async throws {
-        try await postBoc(pending.signedMessage)
+    /// Submits `pending` for the first time. After ``BroadcastError/outcomeUnknown(identifier:reason:)`` the
+    /// caller keeps the record and calls ``reconcile(_:now:)`` later.
+    func submit(_ pending: TonPendingSend) async throws(BroadcastError) {
+        _ = try await submit(pending.signedMessage, normalizedHash: pending.normalizedHash)
     }
 
     /// Reads the wallet's state first, then acts on what it finds:
@@ -164,7 +153,12 @@ public extension TonClient {
             }
 
             if now < Date(timeIntervalSince1970: TimeInterval(pending.validUntil)) {
-                try await submit(pending)
+                do {
+                    try await submit(pending)
+                } catch {
+                    // However a resend fails, it says nothing about the first send.
+                    throw error.underlying
+                }
             }
 
             return .pending

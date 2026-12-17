@@ -4,6 +4,7 @@
 //
 
 import Foundation
+import RequestPool
 import WalletKitRust
 
 /// Internal Bitcoin backend backed by an Esplora client. No push
@@ -12,7 +13,7 @@ import WalletKitRust
 struct EsploraBackend: BitcoinBackend {
     let client: EsploraClient
 
-    init(endpoint: URL, session: URLSession = .shared) {
+    init(endpoint: URL, session: URLSession? = nil) {
         client = EsploraClient(endpoint: endpoint, session: session)
     }
 
@@ -118,8 +119,12 @@ struct EsploraBackend: BitcoinBackend {
         return value
     }
 
-    func broadcast(rawTransaction: Data) async throws -> String {
-        try await client.broadcast(rawTransactionHex: rawTransaction.bitcoinHexEncoded)
+    func submit(rawTransaction: Data, identifier: String, log: AttemptLog) async throws -> Submission.Verdict {
+        try await client.submit(
+            rawTransactionHex: rawTransaction.bitcoinHexEncoded,
+            identifier: identifier,
+            log: log
+        )
     }
 
     func currentHeight() async throws -> UInt64 {

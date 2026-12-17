@@ -1,7 +1,7 @@
 // Tests for Sources/WalletKit/Blockchains/Solana/SolanaRPCClient.swift's
 // `sendTransaction(_:options:)`. Uses `StubURLProtocol` exactly like
 // `JSONRPCClientTests`/`EthereumRPCClientTests` — exercises the real
-// `URLSession`/Moya pipeline without a real network call.
+// `URLSession` pipeline without a real network call.
 
 import Foundation
 import Testing
@@ -34,14 +34,14 @@ struct SolanaRPCClientTests {
         SolanaRPCClient(endpoint: URL(string: "https://example.com/rpc")!, session: stub.urlSession)
     }
 
-    @Test func sendTransactionReturnsTheNodesSignatureOnSuccess() async throws {
+    @Test func sendTransactionReturnsItsOwnSignature() async throws {
         let signature = Data(repeating: 0xAB, count: 64)
         let stub = StubURLProtocol.makeSession(
             response: .success(body: Data(#"{"jsonrpc":"2.0","id":1,"result":"node-reported-signature"}"#.utf8))
         )
 
         let result = try await makeClient(stub).sendTransaction(try wireTransaction(signature: signature))
-        #expect(result == "node-reported-signature")
+        #expect(result == Base58.encode(signature))
     }
 
     /// Covers the ambiguous-retry case: a 429/503 retry can land on
@@ -64,11 +64,14 @@ struct SolanaRPCClientTests {
         let body = #"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid params"}}"#
         let client = makeClient(StubURLProtocol.makeSession(response: .success(body: Data(body.utf8))))
 
-        do {
-            _ = try await client.sendTransaction(try wireTransaction(signature: Data(repeating: 0xEF, count: 64)))
-            Issue.record("expected sendTransaction(_:options:) to throw")
-        } catch let error as BlockchainClientError {
-            #expect(error == .rpcError(code: -32602, message: "invalid params"))
+        let transaction = try wireTransaction(signature: Data(repeating: 0xEF, count: 64))
+        let error = await #expect(throws: BroadcastError.self) { try await client.sendTransaction(transaction) }
+
+        guard case let .rejected(reason)? = error else {
+            Issue.record("expected .rejected, got \(String(describing: error))")
+            return
         }
+
+        #expect(reason as? BlockchainClientError == .rpcError(code: -32602, message: "invalid params"))
     }
 }

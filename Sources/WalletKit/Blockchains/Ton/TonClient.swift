@@ -7,6 +7,7 @@
 
 import BigInt
 import Foundation
+import RequestPool
 
 /// A TON account's lifecycle state.
 public enum TonAccountState: Equatable, Sendable {
@@ -38,7 +39,7 @@ public struct TonClient: BlockchainClientProtocol, Sendable {
     public let network: TonNetwork
     let transport: any TonTransport
 
-    public init(network: TonNetwork, apiKey: String? = nil, session: URLSession = .shared) {
+    public init(network: TonNetwork, apiKey: String? = nil, session: URLSession? = nil) {
         let trimmedKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.init(
             network: network,
@@ -129,9 +130,16 @@ public struct TonClient: BlockchainClientProtocol, Sendable {
 
     /// Submits the signed external message for `transaction` (a ``TonUnsignedTransaction`` envelope) and
     /// returns its TEP-467 normalized hash, hex encoded.
-    public func broadcast(transaction: Data, signature: Data) async throws -> String {
-        let envelope = try JSONDecoder().decode(TonUnsignedTransaction.self, from: transaction)
+    public func broadcast(transaction: Data, signature: Data) async throws(BroadcastError) -> String {
+        let envelope = try preparingBroadcast {
+            try JSONDecoder().decode(TonUnsignedTransaction.self, from: transaction)
+        }
+
         return try await send(envelope, signature: signature)
+    }
+
+    public func identifier(transaction: Data, signature: Data) throws -> String {
+        try JSONDecoder().decode(TonUnsignedTransaction.self, from: transaction).normalizedHash(signature: signature)
     }
 
     // MARK: Account
@@ -170,19 +178,46 @@ public struct TonClient: BlockchainClientProtocol, Sendable {
     // MARK: Submission
 
     /// Submits `transaction` signed with `signature`; see ``broadcast(transaction:signature:)``.
-    public func send(_ transaction: TonUnsignedTransaction, signature: Data) async throws -> String {
-        let boc = try transaction.signedMessage(signature: signature)
-        try await postBoc(boc)
-        return try transaction.normalizedHash(signature: signature)
+    public func send(
+        _ transaction: TonUnsignedTransaction,
+        signature: Data
+    ) async throws(BroadcastError) -> String {
+        let (boc, hash) = try preparingBroadcast {
+            (try transaction.signedMessage(signature: signature), try transaction.normalizedHash(signature: signature))
+        }
+
+        return try await submit(boc, normalizedHash: hash)
     }
 
-    /// Submits an already signed message BoC, for resending a stored request.
-    public func postBoc(_ boc: Data) async throws {
+    /// Submits an already signed message BoC, for resending a stored request. Returns `normalizedHash`.
+    func submit(_ boc: Data, normalizedHash: String) async throws(BroadcastError) -> String {
         struct Accepted: Decodable {}
 
-        let body = try JSONEncoder().encode(["boc": boc.base64EncodedString()])
-        let data = try await transport.submit(network.rpcURL.appending(path: "sendBoc"), body: body)
-        let _: Accepted = try Self.unwrap(data)
+        let body = try preparingBroadcast { try JSONEncoder().encode(["boc": boc.base64EncodedString()]) }
+
+        // toncenter documents that it blocks requests over its rate limit.
+        let submission = Submission(
+            identifier: normalizedHash,
+            throttlingIsRefusal: true,
+            translate: Self.translated
+        )
+
+        return try await submission.run { log in
+            let url = network.rpcURL.appending(path: "sendBoc")
+            let data = try await transport.submit(url, body: body, log: log)
+
+            do {
+                let _: Accepted = try Self.unwrap(data)
+                return .accepted
+            } catch let error as BlockchainClientError {
+                // A server error, or a refusal without a code, says nothing about the message.
+                guard case let .rpcError(code, _) = error, (1 ..< 500).contains(code) else {
+                    throw error
+                }
+
+                return .rejected(error)
+            }
+        }
     }
 
     /// The expected fee of `transaction`, estimated on the actual message including a `StateInit` when the

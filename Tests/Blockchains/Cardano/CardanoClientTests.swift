@@ -69,90 +69,41 @@ struct CardanoClientTests {
         #expect(!token.isNative)
     }
 
-    @Test func broadcastPostsTheSignedCborAndReturnsTheTransactionID() async throws {
-        let stub = StubURLProtocol.makeSession(response: .success(body: Data("submitted-tx-id\n".utf8)))
-        let client = CardanoClient(endpoint: endpoint, projectId: "project-id", session: stub.urlSession)
+    /// A signed transaction with an empty body, and its hash.
+    private static let signed = Data([0x84, 0xA3, 0x00, 0x80, 0x01, 0x80, 0x02, 0x00, 0xA0, 0xF5, 0xF6])
 
-        #expect(try await client.broadcast(transaction: Data(), signature: Data([0xde, 0xad])) == "submitted-tx-id")
-        #expect(stub.capturedRequest?.url?.path == "/api/v0/tx/submit")
-        #expect(stub.capturedRequest?.httpMethod == "POST")
-        #expect(stub.capturedRequest?.value(forHTTPHeaderField: "Content-Type") == "application/cbor")
-        #expect(stub.capturedBody == Data([0xde, 0xad]))
+    private func signedHash() throws -> String {
+        try cardanoTransactionHash(transaction: Self.signed).bareHex
     }
 
-    /// Covers the ambiguous-retry case: a 429/503 retry can land on an
-    /// already-submitted-shaped rejection even though the first attempt
-    /// landed. The canonical tx hash is the *unsigned* body's hash (not a
-    /// hash of the complete signed CBOR, which also includes the witness
-    /// set), so it's recovered locally from the envelope
-    /// `CardanoTransactionBuilder` already produced, instead of trusting a
-    /// possibly-inconsistent second response.
-    @Test func broadcastRecoversTheTxHashLocallyWhenAlreadySubmitted() async throws {
-        let account = try descriptor()
-        let utxos = """
-        [{
-          "address":"\(account.receiveAddress.string)",
-          "amount":[{"unit":"lovelace","quantity":"5000000"}],
-          "output_index":0,
-          "tx_hash":"\(String(repeating: "07", count: 32))"
-        }]
-        """
-        let parameters = """
-        {
-          "coins_per_utxo_size":4310,
-          "key_deposit":2000000,
-          "max_tx_size":16384,
-          "max_val_size":5000,
-          "min_fee_a":44,
-          "min_fee_b":155381,
-          "pool_deposit":500000000
-        }
-        """
-        let buildStub = StubURLProtocol.makeSession(responsesByPath: [
-            "/api/v0/accounts/\(account.stakeAddress)/utxos": .success(body: Data(utxos.utf8)),
-            "/api/v0/epochs/latest/parameters": .success(body: Data(parameters.utf8))
-        ])
-        let builder = CardanoTransactionBuilder(client: CardanoClient(
-            endpoint: endpoint,
-            projectId: "project-id",
-            session: buildStub.urlSession
-        ))
+    @Test func broadcastPostsTheSignedCborAndReturnsItsBodyHash() async throws {
+        let hash = try signedHash()
+        let stub = StubURLProtocol.makeSession(response: .success(body: Data("\"\(hash)\"\n".utf8)))
+        let client = CardanoClient(endpoint: endpoint, projectId: "project-id", session: stub.urlSession)
 
-        let envelope = try await builder.buildTransfer(
-            sender: .account(account),
-            recipient: .recipient(try account.address(role: 0, index: 1)),
-            amount: 1_000_000,
-            token: nil,
-            options: []
-        )
+        #expect(try await client.broadcast(transaction: Data(), signature: Self.signed) == hash)
+        #expect(stub.capturedRequest?.url?.path == "/api/v0/tx/submit")
+        #expect(stub.capturedRequest?.value(forHTTPHeaderField: "Content-Type") == "application/cbor")
+        #expect(stub.capturedBody == Self.signed)
+    }
 
-        let unsigned = try JSONDecoder().decode(CardanoUnsignedTransaction.self, from: envelope)
-        let expectedHash = try unsigned.transactionBodyHash().map { String(format: "%02x", $0) }.joined()
-
-        let submitStub = StubURLProtocol.makeSession(
+    /// A retry after HTTP 429 or 503 can be told that the first attempt landed.
+    @Test func broadcastOfASubmittedTransactionSucceeds() async throws {
+        let stub = StubURLProtocol.makeSession(
             response: .success(statusCode: 400, body: Data("Transaction already submitted".utf8))
         )
 
-        let client = CardanoClient(endpoint: endpoint, projectId: "project-id", session: submitStub.urlSession)
-
-        let result = try await client.broadcast(transaction: envelope, signature: Data([0xde, 0xad]))
-        #expect(result == expectedHash)
-    }
-
-    /// Blockfrost answers a submit with the hash as a JSON string, quotes included.
-    @Test func broadcastReturnsTheHashWithoutItsJSONQuotes() async throws {
-        let stub = StubURLProtocol.makeSession(response: .success(body: Data("\"abc123\"\n".utf8)))
         let client = CardanoClient(endpoint: endpoint, projectId: "project-id", session: stub.urlSession)
 
-        #expect(try await client.broadcast(transaction: Data(), signature: Data([1])) == "abc123")
+        #expect(try await client.broadcast(transaction: Data(), signature: Self.signed) == signedHash())
     }
 
     private static let spentInputs = "All inputs are spent. Transaction has probably already been included"
 
     private struct SpentInputs {
         let client: CardanoClient
-        let envelope: Data
         let hash: String
+        let signed: Data
     }
 
     /// A transaction spending output 0 of a fixed producer, with Blockfrost's answers to the lookups
@@ -162,19 +113,11 @@ struct CardanoClientTests {
         consumedBy: String? = nil,
         lookup: StubURLProtocol.StubResponse? = nil
     ) throws -> SpentInputs {
-        let producer = Data(repeating: 7, count: 32)
-        let unsigned = CardanoUnsignedTransaction(
-            fee: "170000",
-            inputs: [CardanoTransactionInputFfi(outputIndex: 0, txHash: producer)],
-            networkId: 0,
-            outputs: [],
-            signingPaths: [],
-            staking: nil,
-            transactionBody: Data([0xA3, 0x00, 0x80, 0x01, 0x80, 0x02, 0x00]),
-            ttl: 1
-        )
-
-        let hash = try unsigned.transactionBodyHash().map { String(format: "%02x", $0) }.joined()
+        // {0: [[h'07…', 0]], 1: [], 2: 0}
+        let body = Data([0xA3, 0x00, 0x81, 0x82, 0x58, 0x20]) + Data(repeating: 7, count: 32)
+            + Data([0x00, 0x01, 0x80, 0x02, 0x00])
+        let signed = Data([0x84]) + body + Data([0xA0, 0xF5, 0xF6])
+        let hash = try cardanoTransactionHash(transaction: signed).bareHex
         let consumer = consumedBy.map { "\"\($0)\"" } ?? "null"
         let stub = StubURLProtocol.makeSession(responsesByPath: [
             "/api/v0/tx/submit": .success(statusCode: 400, body: Data(Self.spentInputs.utf8)),
@@ -187,8 +130,8 @@ struct CardanoClientTests {
 
         return SpentInputs(
             client: CardanoClient(endpoint: endpoint, projectId: "project-id", session: stub.urlSession),
-            envelope: try JSONEncoder().encode(unsigned),
-            hash: hash
+            hash: hash,
+            signed: signed
         )
     }
 
@@ -196,30 +139,44 @@ struct CardanoClientTests {
     @Test func spentInputsAreSuccessOnlyWhenTheTransactionIsOnChain() async throws {
         let fixture = try spentInputsFixture(landed: true)
 
-        #expect(try await fixture.client.broadcast(transaction: fixture.envelope, signature: Data([1])) == fixture.hash)
+        #expect(try await fixture.client.broadcast(transaction: Data(), signature: fixture.signed) == fixture.hash)
     }
 
-    /// A failed lookup says nothing: it is thrown so the submission stays tracked, not read as a rejection.
+    private func expectUnknown(
+        _ error: BroadcastError?,
+        _ fixture: SpentInputs,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) {
+        guard case let .outcomeUnknown(identifier, _)? = error else {
+            Issue.record("expected .outcomeUnknown, got \(String(describing: error))", sourceLocation: sourceLocation)
+            return
+        }
+
+        #expect(identifier == fixture.hash, sourceLocation: sourceLocation)
+    }
+
+    /// A failed lookup says nothing: it is reported as unknown so the submission stays tracked, not read as a rejection.
     @Test func aFailedLookupIsNotReadAsARejection() async throws {
         let fixture = try spentInputsFixture(landed: false, lookup: .success(statusCode: 500, body: Data("{}".utf8)))
 
-        do {
-            _ = try await fixture.client.broadcast(transaction: fixture.envelope, signature: Data([1]))
-            Issue.record("expected a throw")
-        } catch let WalletKitError.internalError(message) {
-            #expect(!message.contains("probably already been included"))
+        let error = await #expect(throws: BroadcastError.self) {
+            try await fixture.client.broadcast(transaction: Data(), signature: fixture.signed)
         }
+
+        expectUnknown(error, fixture)
     }
 
     /// An input another transaction consumed makes it a rejection: the caller rebuilds.
     @Test func spentInputsAreARejectionOnceAnotherTransactionIsSeenConsumingThem() async throws {
         let fixture = try spentInputsFixture(landed: false, consumedBy: String(repeating: "ab", count: 32))
 
-        do {
-            _ = try await fixture.client.broadcast(transaction: fixture.envelope, signature: Data([1]))
-            Issue.record("expected a throw")
-        } catch let WalletKitError.internalError(message) {
-            #expect(message.contains("probably already been included"))
+        let error = await #expect(throws: BroadcastError.self) {
+            try await fixture.client.broadcast(transaction: Data(), signature: fixture.signed)
+        }
+
+        guard case .rejected(WalletKitError.internalError)? = error else {
+            Issue.record("expected .rejected, got \(String(describing: error))")
+            return
         }
     }
 
@@ -227,13 +184,20 @@ struct CardanoClientTests {
     @Test func spentInputsStayUnresolvedUntilTheIndexCatchesUp() async throws {
         let fixture = try spentInputsFixture(landed: false)
 
-        do {
-            _ = try await fixture.client.broadcast(transaction: fixture.envelope, signature: Data([1]))
-            Issue.record("expected a throw")
-        } catch let WalletKitError.internalError(message) {
-            #expect(message.contains("unresolved"))
-            #expect(!message.contains("status_code"))
+        let error = await #expect(throws: BroadcastError.self) {
+            try await fixture.client.broadcast(transaction: Data(), signature: fixture.signed)
         }
+
+        expectUnknown(error, fixture)
+    }
+
+    @Test func aLookupNamingAnotherTransactionLeavesTheOutcomeUnknown() async throws {
+        let fixture = try spentInputsFixture(landed: false, lookup: .success(body: Data(#"{"hash":"01"}"#.utf8)))
+        let error = await #expect(throws: BroadcastError.self) {
+            try await fixture.client.broadcast(transaction: Data(), signature: fixture.signed)
+        }
+
+        expectUnknown(error, fixture)
     }
 
     /// A dapp resubmitting a confirmed transaction still gets its hash back.

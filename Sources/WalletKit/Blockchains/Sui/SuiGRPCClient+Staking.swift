@@ -63,7 +63,7 @@ extension SuiGRPCClient {
                 }
             }
 
-            let response = try await rpc(.read) {
+            let response = try await rpc {
                 try await ledger.getEpoch(
                     request: ClientRequest(message: request),
                     options: self.callOptions
@@ -123,7 +123,7 @@ extension SuiGRPCClient {
                     }
                 }
 
-                let response = try await rpc(.read) {
+                let response = try await rpc {
                     try await stateClient.listOwnedObjects(
                         request: ClientRequest(message: request),
                         options: self.callOptions
@@ -253,7 +253,7 @@ extension SuiGRPCClient {
                 $0.readMask = Google_Protobuf_FieldMask.with { $0.paths = ["object_id", "contents"] }
             }
 
-            let response = try await rpc(.read) {
+            let response = try await rpc {
                 try await client.batchGetObjects(
                     request: ClientRequest(message: request),
                     options: self.callOptions

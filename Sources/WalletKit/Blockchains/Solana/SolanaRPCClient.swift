@@ -8,6 +8,7 @@
 
 import BigInt
 import Foundation
+import RequestPool
 
 /// A client for a Solana JSON-RPC node — balances, mint/token-account
 /// reads, fee/rent queries, transaction submission, and account history.
@@ -27,7 +28,7 @@ public struct SolanaRPCClient: Sendable {
     ///     `.shared`.
     ///   - validatorIndexEndpoint: An indexer for validator names and rates;
     ///     `nil` keeps to the node's own list.
-    public init(endpoint: URL, session: URLSession = .shared, validatorIndexEndpoint: URL? = nil) {
+    public init(endpoint: URL, session: URLSession? = nil, validatorIndexEndpoint: URL? = nil) {
         rpc = JSONRPCClient(endpoint: endpoint, session: session)
         self.validatorIndexEndpoint = validatorIndexEndpoint
     }
@@ -468,45 +469,53 @@ extension SolanaRPCClient {
     /// encoding. If `options.commitment` is set, waits for that
     /// commitment (via `getSignatureStatuses` polling) before returning.
     ///
-    /// - Throws: ``BlockchainClientError`` for a transport/RPC failure,
-    ///   for a transaction that lands but fails on-chain, or for a
-    ///   confirmation wait that exceeds `confirmationTimeout`.
+    /// - Throws: ``BroadcastError``. A transaction that was accepted but then
+    ///   failed on chain, or whose confirmation wait failed, is
+    ///   ``BroadcastError/outcomeUnknown(identifier:reason:)``: its record
+    ///   must be kept.
     public func sendTransaction(
         _ signedTransaction: Data,
         options: SolanaSendTransactionOptions = .init()
-    ) async throws -> String {
-        let signature: String
+    ) async throws(BroadcastError) -> String {
+        let identifier = try preparingBroadcast { try Self.identifier(of: signedTransaction) }
 
-        do {
-            signature = try await rpc.call(
-                method: "sendTransaction",
-                params: SendTransactionParams(transaction: signedTransaction.base64EncodedString(), options: options)
-            )
-        } catch let BlockchainClientError.rpcError(_, message)
-            where message.localizedCaseInsensitiveContains("already been processed")
-                || message.localizedCaseInsensitiveContains("already known") {
-            // A 429/503 retry can land on this after the first attempt
-            // actually landed. Solana has no separate transaction hash —
-            // the signature is the identifier, and it's already embedded
-            // in the wire transaction, so recover it locally instead of
-            // surfacing a false failure. Doesn't wait for confirmation on
-            // this path, matching `EthereumRPCClient.broadcast(_:)`'s
-            // narrower scope: report the identifier, not replicate the
-            // full happy-path wait.
-            let wireTransaction = try SolanaWireTransaction(parsing: signedTransaction)
-
-            guard let recoveredSignature = wireTransaction.signatures.first else {
-                throw BlockchainClientError.decodingFailed(reason: "signed transaction has no signatures")
+        let signature = try await Submission(identifier: identifier).run { log in
+            do {
+                try await rpc.submit(
+                    method: "sendTransaction",
+                    params: SendTransactionParams(
+                        transaction: signedTransaction.base64EncodedString(),
+                        options: options
+                    ),
+                    log: log
+                )
+            } catch let error as JSONRPCError
+                where error.message.localizedCaseInsensitiveContains("already been processed")
+                    || error.message.localizedCaseInsensitiveContains("already known") {
+                // An earlier attempt landed.
             }
 
-            return Base58.encode(recoveredSignature)
+            return .accepted
         }
 
         if let commitment = options.commitment {
-            try await confirmTransaction(signature: signature, commitment: commitment)
+            do {
+                try await confirmTransaction(signature: signature, commitment: commitment)
+            } catch {
+                throw .outcomeUnknown(identifier: signature, reason: error)
+            }
         }
 
         return signature
+    }
+
+    /// The first signature of a wire transaction, which is its identifier.
+    static func identifier(of signedTransaction: Data) throws -> String {
+        guard let signature = try SolanaWireTransaction(parsing: signedTransaction).signatures.first else {
+            throw BlockchainClientError.decodingFailed(reason: "signed transaction has no signatures")
+        }
+
+        return Base58.encode(signature)
     }
 
     private struct SignatureStatusesParams: Encodable {

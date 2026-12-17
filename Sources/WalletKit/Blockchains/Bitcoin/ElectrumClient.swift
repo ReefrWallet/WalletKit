@@ -4,6 +4,7 @@
 //
 
 import Foundation
+import RequestPool
 import CryptoKit
 import WalletKitRust
 
@@ -131,14 +132,20 @@ struct ElectrumClient: Sendable {
         return try Data(hexString: hex)
     }
 
-    /// `blockchain.transaction.broadcast`.
-    func broadcast(rawTransactionHex: String) async throws -> String {
-        let result = try await connection.call(method: "blockchain.transaction.broadcast", params: [rawTransactionHex])
-        guard let txid = result as? String else {
-            throw BlockchainClientError.decodingFailed(reason: "malformed broadcast response")
+    /// `blockchain.transaction.broadcast` of a transaction whose txid is `identifier`.
+    func submit(
+        rawTransactionHex: String,
+        identifier: String,
+        log: AttemptLog
+    ) async throws -> Submission.Verdict {
+        do {
+            let txid = try await connection.submit(rawTransactionHex: rawTransactionHex, log: log)
+            // Old servers return bitcoind's refusal as the result.
+            return try .acknowledged(txid as? String, as: identifier)
+        } catch let BlockchainClientError.rpcError(_, message) where BitcoinClient.isDuplicate(message) {
+            // The server has it from an earlier broadcast.
+            return .accepted
         }
-
-        return txid
     }
 
     /// `blockchain.estimatefee` — BTC per kilobyte; converted to sat/vB.
