@@ -47,6 +47,9 @@ actor ElectrumConnection {
     private let responseTimeout: Duration
     private let sendOverride: (@Sendable (String, [Any]) async throws -> Any)?
     private var connection: NWConnection?
+    /// Tells the current connection's callbacks from late ones of a replaced connection,
+    /// which may have had the same address and thus `ObjectIdentifier`.
+    private var connectionId: Int?
     private var state: ConnectionState = .idle
     private var connectDeadline: Task<Void, Error>?
     private var lastReceived: ContinuousClock.Instant?
@@ -253,8 +256,9 @@ actor ElectrumConnection {
     /// Starts connecting, for callers about to wait in `state`.
     private func open() {
         let connection = NWConnection(host: host, port: port, using: useTLS ? .tls : .tcp)
-        let connectionId = ObjectIdentifier(connection)
+        let connectionId = makeId()
         self.connection = connection
+        self.connectionId = connectionId
         receiveBuffer.removeAll()
         state = .connecting([:])
 
@@ -279,7 +283,7 @@ actor ElectrumConnection {
         waiter.resume(throwing: CancellationError())
     }
 
-    private func connectTimedOut(_ connectionId: ObjectIdentifier) {
+    private func connectTimedOut(_ connectionId: Int) {
         guard isCurrent(connectionId), case .connecting = state else {
             return
         }
@@ -311,11 +315,11 @@ actor ElectrumConnection {
         }
     }
 
-    private func isCurrent(_ connectionId: ObjectIdentifier) -> Bool {
-        connection.map(ObjectIdentifier.init) == connectionId
+    private func isCurrent(_ connectionId: Int) -> Bool {
+        connectionId == self.connectionId
     }
 
-    private func handleStateChange(_ newState: NWConnection.State, of connectionId: ObjectIdentifier) {
+    private func handleStateChange(_ newState: NWConnection.State, of connectionId: Int) {
         // Late callbacks from a connection already replaced by `reset(_:)`.
         guard isCurrent(connectionId) else {
             return
@@ -356,6 +360,7 @@ actor ElectrumConnection {
     private func reset(_ error: Error) {
         let previous = connection
         connection = nil
+        connectionId = nil
         connectDeadline?.cancel()
 
         if case let .connecting(waiters) = state {
@@ -384,11 +389,10 @@ actor ElectrumConnection {
     }
 
     private func receiveNext() {
-        guard let connection else {
+        guard let connection, let connectionId else {
             return
         }
 
-        let connectionId = ObjectIdentifier(connection)
         connection.receive(
             minimumIncompleteLength: 1,
             maximumLength: 64 * 1024
@@ -397,7 +401,7 @@ actor ElectrumConnection {
         }
     }
 
-    private func handleReceive(data: Data?, isComplete: Bool, error: Error?, of connectionId: ObjectIdentifier) {
+    private func handleReceive(data: Data?, isComplete: Bool, error: Error?, of connectionId: Int) {
         guard isCurrent(connectionId) else {
             return
         }
