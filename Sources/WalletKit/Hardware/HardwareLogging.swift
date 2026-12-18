@@ -6,25 +6,22 @@
 //  Copyright © 2026 Reefr Wallet. All rights reserved.
 //
 
+import os
 import WalletKitRust
 
-/// Opt-in diagnostics from the hardware wallet code.
+/// Opt-in diagnostics from the hardware wallet code, logged to the unified log
+/// (subsystem `xyz.reefr.walletkit`, category `Hardware`).
 public enum HardwareLogging {
-    /// Starts delivering hardware diagnostics to `handler`, which may be
-    /// called from any thread, or stops them with `nil`. Off by default.
-    public static func setHandler(_ handler: (@Sendable (String) -> Void)?) {
-        setHardwareLogger(logger: handler.map(HardwareLoggerBridge.init(handler:)))
+    /// Starts or stops logging hardware diagnostics. Off by default.
+    public static func setEnabled(_ enabled: Bool) {
+        setHardwareLogger(logger: enabled ? HardwareLoggerBridge() : nil)
     }
 }
 
 private final class HardwareLoggerBridge: HardwareLoggerFfi {
-    private let handler: @Sendable (String) -> Void
-
-    init(handler: @escaping @Sendable (String) -> Void) {
-        self.handler = handler
-    }
+    private static let logger = Logger(subsystem: "xyz.reefr.walletkit", category: "Hardware")
 
     func log(message: String) {
-        handler(message)
+        Self.logger.debug("\(message, privacy: .public)")
     }
 }
