@@ -72,6 +72,43 @@ struct TonJettonFixture {
         return try await send(message, to: wallets, value: attached)
     }
 
+    /// Sends all of `holder`'s Jettons back to the admin and waits until the admin holds them, first topping up
+    /// `holder` with the Gram the transfer needs. Unused Gram returns to `holder` for the next run.
+    func giveBack(from holder: TonPKeySigner) async throws {
+        let owner = try admin.address()
+        let holderAddress = try holder.address()
+        let needed = TonTransactionBuilder.defaultJettonAttachment + TonTransactionBuilder.jettonFeeReserve
+        let gram = try await client.getNativeBalance(holderAddress)
+
+        if gram < needed {
+            let transfer = try await TonTransactionBuilder(client: client, publicKey: admin.account.publicKey.rawBytes)
+                .buildTransfer(
+                    sender: owner,
+                    recipient: holderAddress,
+                    // A margin over `needed`, since storage fees take a little on arrival.
+                    amount: needed + 10_000_000 - gram,
+                    token: nil,
+                    options: [.tonBounce(false)]
+                )
+
+            _ = try await client.broadcast(transaction: transfer, signature: try await admin.sign(transaction: transfer))
+            try await waitUntil("\(holderAddress.string) is topped up") {
+                try await client.getNativeBalance(holderAddress) >= needed
+            }
+        }
+
+        let master = try minter
+        let amount = try await client.jettonBalance(owner: holderAddress, master: master)
+        let adminBefore = try await client.jettonBalance(owner: owner, master: master)
+        let transfer = try await TonTransactionBuilder(client: client, publicKey: holder.account.publicKey.rawBytes)
+            .buildTransfer(sender: holderAddress, recipient: owner, amount: amount, token: master.string, options: [])
+
+        _ = try await client.broadcast(transaction: transfer, signature: try await holder.sign(transaction: transfer))
+        try await waitUntil("the admin gets \(amount) Jettons back") {
+            try await client.jettonBalance(owner: owner, master: master) >= adminBefore + amount
+        }
+    }
+
     /// Signs and broadcasts an external request from the admin's wallet carrying `message`.
     private func send(_ message: TonCell, to destination: TonAddress, value: BigUInt) async throws -> String {
         let owner = try admin.address()
@@ -98,6 +135,18 @@ struct TonJettonFixture {
         let data = try JSONEncoder().encode(request)
         let signature = try await admin.sign(transaction: data)
         return try await client.broadcast(transaction: data, signature: signature)
+    }
+
+    private func waitUntil(_ what: String, _ condition: () async throws -> Bool) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(90))
+
+        while try await !condition() {
+            guard ContinuousClock.now < deadline else {
+                throw BlockchainClientError.transportError(reason: "timed out waiting until \(what)")
+            }
+
+            try await Task.sleep(for: .seconds(3))
+        }
     }
 
     // MARK: Cells
